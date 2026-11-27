@@ -61,6 +61,9 @@ struct Params {
   int oea_row0 = 0;
   float prune_tau = 0.f;
   int prune_mink = kTopK;
+  float sing_tau = 0.f;
+  int sing_mink = kTopK;
+  int sing_row0 = 0;
 };
 
 // The sorted union of the experts picked by M <= RB rows, with each row's routing weight.
@@ -109,14 +112,27 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
       if ((tid & 31) < kTopK) U.sel_id[r * kTopK + (tid & 31)] = id, U.sel_w[r * kTopK + (tid & 31)] = w;
     }
   __syncthreads();
-  if (a.logits && a.prune_tau > 0.f && a.prune_mink < kTopK) {
+  if (a.logits && ((a.prune_tau > 0.f && a.prune_mink < kTopK) || (a.sing_tau > 0.f && a.sing_mink < kTopK))) {
+    __shared__ uint32_t seen_m[kMaskWords], shared_m[kMaskWords];
+    const bool use_sing = (M >= 2) && (a.sing_tau > 0.f) && (a.sing_mink < kTopK);
+    if (use_sing) {
+      if (tid < kMaskWords) seen_m[tid] = 0, shared_m[tid] = 0;
+      __syncthreads();
+      if (tid < ne) {
+        const int eid = U.sel_id[tid];
+        const uint32_t bit = 1u << (eid & 31);
+        if (atomicOr(&seen_m[eid >> 5], bit) & bit) atomicOr(&shared_m[eid >> 5], bit);
+      }
+      __syncthreads();
+    }
     for (int r = tid; r < M; r += blockDim.x) {
       float ws[kTopK];
-      int ord[kTopK];
+      int eids[kTopK], ord[kTopK];
       float sum_all = 0.f;
 #pragma unroll
       for (int k = 0; k < kTopK; ++k) {
         ws[k] = U.sel_w[r * kTopK + k];
+        eids[k] = U.sel_id[r * kTopK + k];
         ord[k] = k;
         sum_all += ws[k];
       }
@@ -126,10 +142,21 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
         ord[j + 1] = key;
       }
       const float thr = a.prune_tau * sum_all;
+      const float sthr = a.sing_tau * sum_all;
+      const bool row_sing = use_sing && (r >= 1 || a.sing_row0 != 0);
       float sum_kept = 0.f;
       for (int i = 0; i < kTopK; ++i) {
         const int k = ord[i];
-        if (i >= a.prune_mink && ws[k] < thr) ws[k] = 0.f;
+        const int eid = eids[k];
+        const bool is_shared = use_sing && ((shared_m[eid >> 5] >> (eid & 31)) & 1u);
+        bool drop = false;
+        if (row_sing) {
+          if (is_shared) drop = false;  // FREE: already loaded from DRAM by another row in this step
+          else drop = (i >= a.sing_mink && ws[k] < sthr) || (a.prune_tau > 0.f && i >= a.prune_mink && ws[k] < thr);
+        } else {
+          drop = (a.prune_tau > 0.f) && (i >= a.prune_mink) && (ws[k] < thr);
+        }
+        if (drop) ws[k] = 0.f;
         else sum_kept += ws[k];
       }
       const float renorm = sum_kept > 0.f ? (sum_all / sum_kept) : 1.f;
@@ -148,7 +175,7 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
       id = __ldcg(a.idx + tid);
       w = __ldcg(a.wts + tid);
     }
-    keep = !(a.prune_tau > 0.f) || (w > 0.f);
+    keep = (!(a.prune_tau > 0.f) && !(a.sing_tau > 0.f)) || (w > 0.f);
     if (keep) atomicOr(&U.mask[id >> 5], 1u << (id & 31));
   }
   __syncthreads();
@@ -2015,7 +2042,7 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
     static int v[3] = {0, 0, 1 << 30};
     if (const char* e = getenv("DSGB10_OEA")) {
       int k0 = 0, kp = 0, mr = 0;
-      if (sscanf(e, "%d,%d,%d", &k0, &kp, &mr) == 3 && k0 >= 1 && k0 < kTopK && kp >= kTopK && kp <= 16 && mr >= 2) {
+      if (sscanf(e, "%d,%d,%d", &k0, &kp, &mr) == 3 && k0 >= 1 && k0 < kTopK && kp >= kTopK && kp <= 24 && mr >= 2) {
         v[0] = k0, v[1] = kp, v[2] = mr;
         fprintf(stderr, "moe: DSGB10_OEA re-routing on: keep top %d, prefer the batch's core among top %d, from %d rows\n", k0, kp, mr);
       } else {
@@ -2026,18 +2053,30 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
   }();
   p.oea_k0 = oea[0], p.oea_kp = oea[1], p.oea_min = oea[2];
   p.oea_sess = oea_sess, p.oea_rows = oea_rows, p.oea_row0 = oea_row0;
-  static const std::pair<float, int> prune = [] {
-    float tau = 0.f;
-    int mk = kTopK;
+  struct PruneCfg {
+    float tau;
+    int mink;
+    float sing_tau;
+    int sing_mink;
+    int sing_row0;
+  };
+  static const PruneCfg prune = [] {
+    PruneCfg r{0.f, kTopK, 0.f, kTopK, 0};
     if (const char* e = getenv("DSGB10_MOE_PRUNE")) {
-      if (sscanf(e, "%f,%d", &tau, &mk) == 2 && tau > 0.f && tau <= 1.f && mk >= 1 && mk < kTopK)
-        fprintf(stderr, "moe: DSGB10_MOE_PRUNE on: drop experts with weight < %.3f*sum, keep at least top %d (lossy)\n", tau, mk);
-      else
-        die("DSGB10_MOE_PRUNE=%s: expected TAU,MINK with 0 < TAU <= 1 and 1 <= MINK < 6", e);
+      const int n = sscanf(e, "%f,%d,%f,%d,%d", &r.tau, &r.mink, &r.sing_tau, &r.sing_mink, &r.sing_row0);
+      if (n >= 2 && r.tau >= 0.f && r.tau <= 1.f && r.mink >= 1 && r.mink <= kTopK) {
+        if (r.sing_mink < 1) r.sing_mink = 1;
+        if (r.sing_mink > kTopK) r.sing_mink = kTopK;
+        fprintf(stderr, "moe: DSGB10_MOE_PRUNE on: tau=%.3f mink=%d sing_tau=%.3f sing_mink=%d sing_row0=%d\n",
+                r.tau, r.mink, r.sing_tau, r.sing_mink, r.sing_row0);
+      } else {
+        die("DSGB10_MOE_PRUNE=%s: expected TAU,MINK[,SING_TAU,SING_MINK[,SING_ROW0]]", e);
+      }
     }
-    return std::make_pair(tau, mk);
+    return r;
   }();
-  p.prune_tau = prune.first, p.prune_mink = prune.second;
+  p.prune_tau = prune.tau, p.prune_mink = prune.mink;
+  p.sing_tau = prune.sing_tau, p.sing_mink = prune.sing_mink, p.sing_row0 = prune.sing_row0;
   run_moe(p, cfg, st);
 }
 

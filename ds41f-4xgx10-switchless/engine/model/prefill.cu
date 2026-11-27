@@ -55,6 +55,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     p.dp_attn = dp_e && std::atoi(dp_e) != 0;
     const char* a32_e = std::getenv("DSGB10_PF_ATTN32");
     p.dp_attn32 = a32_e && std::atoi(a32_e) != 0;
+    const char* wfp8_e = std::getenv("DSGB10_PF_WOA_FP8");
+    p.woa_fp8 = p.dp_attn32 && wfp8_e && std::atoi(wfp8_e) != 0;
     const char* sh_e = std::getenv("DSGB10_PF_SH");
     p.dp_sh = sh_e && std::atoi(sh_e) != 0;
     const char* at_e = std::getenv("DSGB10_PF_MOE_AT");
@@ -597,7 +599,8 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : kvs[kv_slot(kv_source(L))].compressed();
     if (n > 0) {
       if (p.dp_attn32)
-        dsk::sparse_attn_dp32_p(U(p.q), p.pos + r0, n, tab, win, ckv, tk, kmax, g.sink, U(p.o), st, std::max(win_lo, 0));
+        dsk::sparse_attn_dp32_p(U(p.q), p.pos + r0, n, tab, win, ckv, tk, kmax, g.sink, U(p.o), st, std::max(win_lo, 0),
+                                p.woa_fp8);
       else
         dsk::sparse_attn_dp_p(U(p.q), p.pos + r0, n, tab, win, ckv, tk, kmax, g.sink, U(p.o), st, std::max(win_lo, 0));
     }
@@ -609,7 +612,13 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     }
     if (pr) prof_rec(p, Prefill::kPrWoa, st);
     if (n > 0) {
-      dsk::gemm_woa_p(p.o, n, g.woa, g.soa, kRanks * kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
+      if (p.woa_fp8) {
+        const uint8_t* oq = reinterpret_cast<const uint8_t*>(p.o);
+        const uint8_t* os = oq + (size_t)n * (kRanks * kQ);
+        dsk::gemm_woa_fp8_p(oq, os, n, g.woa, g.soa, kRanks * kOPart, kWoaK, kOGroupRows, p.oq, p.os, st);
+      } else {
+        dsk::gemm_woa_p(p.o, n, g.woa, g.soa, kRanks * kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
+      }
       if (pr) prof_rec(p, Prefill::kPrWob, st);
       const dsk::Fp8Seg wob_seg{g.wob_all, g.sob_all, p.sub, kDim};
       dsk::gemm_fp8_p(p.oq, p.os, n, &wob_seg, 1, kRanks * kOPart, st);

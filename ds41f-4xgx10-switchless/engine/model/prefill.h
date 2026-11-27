@@ -53,7 +53,8 @@ struct PLayer {
 struct Prefill {
   int cap = 0, Q = 0;        // Q = q_rows(cap)
   bool dp_attn = false;      // DSGB10_PF_DP=1: row-sharded 64-head attention on encoder layers 0..19
-  bool dp_attn32 = false;    // DSGB10_PF_ATTN32=1: 32-head fused DP sparse attention kernel
+  bool dp_attn32 = false;    // DSGB10_PF_ATTN32=1|3: 32-head fused DP sparse attention kernel
+  bool woa_fp8 = false;      // DSGB10_PF_WOA_FP8=1: fused MXFP8 attn out + 244-TFLOPS FP8 wo_a
   bool dp_sh = false;        // DSGB10_PF_SH=1: replicated shared expert overlapped under FFN all-gather
   int moe_at = 0;            // DSGB10_PF_MOE_AT=G (4,5,8,10): L2-resident atomic strip combine + RS
   bool moe_at_bf16 = false;  // DSGB10_PF_MOE_AT_BF16=1: bf16 L2-resident strip (half L2 footprint!)

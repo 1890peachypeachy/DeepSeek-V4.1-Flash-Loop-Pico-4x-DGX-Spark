@@ -1051,6 +1051,16 @@ __device__ __forceinline__ void qk_block32_nvf4(const uint8_t* cod, const uint8_
   }
 }
 
+__device__ __forceinline__ void finish_pair_f(float& x0, float& x1, int d, const float2* tb) {
+  x0 = attn::bfround(x0);
+  x1 = attn::bfround(x1);
+  if (d >= kHead - kRope) {
+    const float2 cs = tb[(d - (kHead - kRope)) >> 1];
+    attn::rope_pair(x0, x1, cs.x, cs.y, true);
+  }
+}
+
+template <bool kOutFp8>
 __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
   extern __shared__ __align__(16) uint8_t sm[];
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, kg = w >> 1, dg = w & 1, g = lane >> 2, t = lane & 3;
@@ -1237,16 +1247,44 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
 #pragma unroll
       for (int hh = 0; hh < 2; ++hh) {
         const float dd = hh ? d1 : d0;
-        uint32_t wv[8];
+        if constexpr (kOutFp8) {
+          float fx[16];
+          float mx = 0.f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          wv[i] = finish_pair(__fdiv_rn(oo[2 * i][2 * hh], dd), __fdiv_rn(oo[2 * i + 1][2 * hh], dd), dbase + 2 * i, tb);
-          wv[4 + i] = finish_pair(__fdiv_rn(oo[2 * i][2 * hh + 1], dd), __fdiv_rn(oo[2 * i + 1][2 * hh + 1], dd),
-                                  dbase + 8 + 2 * i, tb);
+          for (int i = 0; i < 4; ++i) {
+            float x0 = __fdiv_rn(oo[2 * i][2 * hh], dd), x1 = __fdiv_rn(oo[2 * i + 1][2 * hh], dd);
+            finish_pair_f(x0, x1, dbase + 2 * i, tb);
+            fx[2 * i] = x0; fx[2 * i + 1] = x1;
+            mx = fmaxf(mx, fmaxf(fabsf(x0), fabsf(x1)));
+            float y0 = __fdiv_rn(oo[2 * i][2 * hh + 1], dd), y1 = __fdiv_rn(oo[2 * i + 1][2 * hh + 1], dd);
+            finish_pair_f(y0, y1, dbase + 8 + 2 * i, tb);
+            fx[8 + 2 * i] = y0; fx[8 + 2 * i + 1] = y1;
+            mx = fmaxf(mx, fmaxf(fabsf(y0), fabsf(y1)));
+          }
+          mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+          const uint32_t sb = act_scale_byte(mx);
+          uint32_t qv[4] = {0, 0, 0, 0};
+#pragma unroll
+          for (int k = 0; k < 4; ++k)
+#pragma unroll
+            for (int b = 0; b < 4; ++b) qv[k] |= quant_e4m3(fx[4 * k + b], sb) << (8 * b);
+          uint8_t* oq = reinterpret_cast<uint8_t*>(a.out);
+          uint8_t* os = oq + (size_t)a.rows * (4 * kHeads * kHead);
+          const size_t hrow = ((size_t)r * 4 + hg) * kHeads + g + 8 * hh;
+          *reinterpret_cast<uint4*>(oq + hrow * kHead + dbase) = make_uint4(qv[0], qv[1], qv[2], qv[3]);
+          if ((t & 1) == 0) os[hrow * (kHead / 32) + (dbase >> 5)] = (uint8_t)sb;
+        } else {
+          uint32_t wv[8];
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            wv[i] = finish_pair(__fdiv_rn(oo[2 * i][2 * hh], dd), __fdiv_rn(oo[2 * i + 1][2 * hh], dd), dbase + 2 * i, tb);
+            wv[4 + i] = finish_pair(__fdiv_rn(oo[2 * i][2 * hh + 1], dd), __fdiv_rn(oo[2 * i + 1][2 * hh + 1], dd),
+                                    dbase + 8 + 2 * i, tb);
+          }
+          uint4* dst = reinterpret_cast<uint4*>(a.out + (((size_t)r * 4 + hg) * kHeads + g + 8 * hh) * kHead + dbase);
+          dst[0] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
+          dst[1] = make_uint4(wv[4], wv[5], wv[6], wv[7]);
         }
-        uint4* dst = reinterpret_cast<uint4*>(a.out + (((size_t)r * 4 + hg) * kHeads + g + 8 * hh) * kHead + dbase);
-        dst[0] = make_uint4(wv[0], wv[1], wv[2], wv[3]);
-        dst[1] = make_uint4(wv[4], wv[5], wv[6], wv[7]);
       }
     };
     write_hg(0, o0, l0[0], l1[0], m0[0], m1[0]);
@@ -1333,13 +1371,14 @@ void sparse_attn_dp_p(const uint16_t* q_pre, const int* pos, int rows, const flo
 
 void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                         attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out,
-                        cudaStream_t s, int win_lo) {
+                        cudaStream_t s, int win_lo, bool out_fp8) {
   static const int nsm = [] {
     int d, n;
     CUDA_CHECK(cudaGetDevice(&d));
     CUDA_CHECK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d));
     CUDA_CHECK(cudaFuncSetAttribute(attn_p32_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
-    CUDA_CHECK(cudaFuncSetAttribute(attn_p32_nvf4_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_p32_nvf4_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
+    CUDA_CHECK(cudaFuncSetAttribute(attn_p32_nvf4_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, k32Smem));
     return n;
   }();
   static const int mode = [] {
@@ -1363,8 +1402,10 @@ void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const f
   a.scale = (float)std::pow(512.0, -0.5);
   a.out = out;
   const int rg = std::min(rows, std::max(1, nsm / 2));
-  if (mode >= 3)
-    attn_p32_nvf4_kernel<<<rg * 2, kThreads, k32Smem, s>>>(a);
+  if (out_fp8)
+    attn_p32_nvf4_kernel<true><<<rg * 2, kThreads, k32Smem, s>>>(a);
+  else if (mode >= 3)
+    attn_p32_nvf4_kernel<false><<<rg * 2, kThreads, k32Smem, s>>>(a);
   else
     attn_p32_kernel<<<rg * 2, kThreads, k32Smem, s>>>(a);
   CUDA_CHECK(cudaGetLastError());

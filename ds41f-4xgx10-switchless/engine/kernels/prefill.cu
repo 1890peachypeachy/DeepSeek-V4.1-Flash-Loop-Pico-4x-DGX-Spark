@@ -194,7 +194,7 @@ void set_smem(K kernel, size_t bytes) {
 // FP8 x FP8 GEMM. CTA tile BM x BN, K in stages of 64 (one L1 block). Shared memory per stage: A
 // [BM][64] and B [BN][64], 16-byte chunk c of row r stored at chunk c ^ ((r >> 1) & 3), which keeps
 // both the cp.async writes and the ldmatrix reads free of bank conflicts.
-enum { kEpiBf16 = 0, kEpiSwiglu = 1 };
+enum { kEpiBf16 = 0, kEpiSwiglu = 1, kEpiActQuant = 2 };
 
 struct GemmArgs {
   const uint8_t *xq, *xs;  // e4m3 [M][K], ue8m0 [M][K/32]
@@ -204,6 +204,8 @@ struct GemmArgs {
   int tile0[kMaxSegs + 1];  // first n-tile of each segment
   uint8_t *hq, *hs;         // SwiGLU out: e4m3 [M][n_inter], ue8m0 [M][n_inter / 32]
   int n_inter;
+  int ldx = 0;              // row stride of xq (0 -> K); >K for block-diagonal wo_a
+  int group_rows = 0;       // block-diagonal output rows per group (0 -> single group)
   bool swap_xy = false;     // true: m-tiles along x, n-tiles along y (keeps W + A in L2 when N > M)
 };
 
@@ -235,6 +237,8 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
     return n_base + r;
   };
 
+  const int ldx = a.ldx ? a.ldx : K;
+  const int grp = (a.group_rows > 0) ? (n_base / a.group_rows) : 0;
   const uint8_t* asrc[ACH];
   uint32_t adst[ACH];
   bool aok[ACH];
@@ -242,7 +246,7 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
   for (int j = 0; j < ACH; ++j) {
     const int i = tid + j * NTH, r = i >> 2, c = i & 3, row = m0 + r;
     aok[j] = row < M;
-    asrc[j] = a.xq + (size_t)(aok[j] ? row : 0) * K + 16 * c;
+    asrc[j] = a.xq + (size_t)(aok[j] ? row : 0) * ldx + (size_t)grp * K + 16 * c;
     adst[j] = r * 64 + 16 * (c ^ ((r >> 1) & 3));
   }
   const uint8_t* bsrc[BCH];
@@ -257,10 +261,11 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
   }
   // scale bytes of both 32-blocks of a stage in one 16-bit load (KB is even), a stage ahead
   const uint16_t* sfa_p[MI];
+  const int lds = ldx / 32;
 #pragma unroll
   for (int mi = 0; mi < MI; ++mi) {
     const int row = min(m0 + wm * WM + mi * 16 + g + 8 * (lane & 1), M - 1);
-    sfa_p[mi] = reinterpret_cast<const uint16_t*>(a.xs + (size_t)row * KB);
+    sfa_p[mi] = reinterpret_cast<const uint16_t*>(a.xs + (size_t)row * lds + (size_t)grp * KB);
   }
   const uint16_t* sfb_p[NI];
 #pragma unroll
@@ -359,6 +364,20 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
         *reinterpret_cast<uint4*>(sg.y + (size_t)row * (sg.ld ? sg.ld : sg.N) + n_base + 8 * c8) =
             *reinterpret_cast<const uint4*>(&sC[r * LDC + 8 * c8]);
     }
+  } else if constexpr (EPI == kEpiActQuant) {
+    constexpr int NB = BN / 32;
+    static_assert((BM * NB) % (NTH / 4) == 0, "act_quant epilogue passes");
+    for (int u0 = 0; u0 < BM * NB; u0 += NTH / 4) {
+      const int u = u0 + tid / 4, r = u / NB, jb = u % NB, row = m0 + r, c = 32 * jb + 8 * (lane & 3);
+      float v[8];
+      bf16x8(*reinterpret_cast<const uint4*>(&sC[r * LDC + c]), v);
+      uint32_t e;
+      const uint2 qv = quant8(v, e);
+      if (row < M) {
+        *reinterpret_cast<uint2*>(a.hq + (size_t)row * a.n_inter + n_base + c) = qv;
+        if ((lane & 3) == 0) a.hs[(size_t)row * (a.n_inter / 32) + n_base / 32 + jb] = (uint8_t)e;
+      }
+    }
   } else {
     constexpr int NB = BN / 64;  // 32-wide blocks of h per row; 8 blocks per warp and pass
     static_assert((BM * NB) % (NTH / 4) == 0, "epilogue passes");
@@ -390,7 +409,7 @@ void launch_gemm_fp8(const GemmArgs& a_in, int ntiles, cudaStream_t st) {
   // When weight matrix exceeds half of L2 (e.g. DP wq_b 42 MB, wo_b 42 MB) and N > M, sweep M-tiles
   // first so each N-tile's weights are read from DRAM once across all M rows instead of M/BM times.
   const size_t w_bytes = (size_t)ntiles * BN * a.K;
-  a.swap_xy = (EPI == kEpiBf16) && (w_bytes > (12ull << 20)) && (ntiles * BN > a.M);
+  a.swap_xy = (EPI == kEpiBf16 || EPI == kEpiActQuant) && (w_bytes > (12ull << 20)) && (ntiles * BN > a.M);
   const dim3 grid = a.swap_xy ? dim3(mtiles, ntiles) : dim3(ntiles, mtiles);
   launch_pdl(k_gemm_fp8<BM, BN, WM, WN, STAGES, EPI>, grid, dim3(NTH), smem, st, true, a);
 }
@@ -1930,6 +1949,19 @@ void gemm_bf16_rows_p(const __nv_bfloat16* x, int M, int K, const uint16_t* W0, 
     launch_gemm16<128, 128, 64, 32, 3, false>(a, st);
   else
     launch_gemm16<64, 64, 32, 32, 4, false>(a, st);
+}
+
+void gemm_woa_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,
+                    int group_rows, uint8_t* q, uint8_t* qs, cudaStream_t st) {
+  if (M < 1 || K % 64 || N % 128 || group_rows % 128) die("gemm_woa_fp8_p: M=%d N=%d K=%d", M, N, K);
+  GemmArgs a{};
+  a.xq = xq; a.xs = xs; a.M = M; a.K = K; a.nseg = 1;
+  a.seg[0] = Fp8Seg{W, S, nullptr, N, N};
+  a.tile0[0] = 0; a.tile0[1] = N / 128;
+  a.hq = q; a.hs = qs; a.n_inter = N;
+  a.ldx = K * (N / group_rows);
+  a.group_rows = group_rows;
+  launch_gemm_fp8<128, 128, 64, 64, 3, kEpiActQuant>(a, N / 128, st);
 }
 
 void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,

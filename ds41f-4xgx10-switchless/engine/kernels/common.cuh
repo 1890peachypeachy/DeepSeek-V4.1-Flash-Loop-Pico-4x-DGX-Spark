@@ -320,7 +320,7 @@ __device__ __forceinline__ void router_row(const float* logits, const float* bia
 // keep the row's natural picks in rank order. The weights: router_row's formula over the chosen scores. One warp.
 __device__ __forceinline__ void router_row_oea(const float* logits, const float* bias, int E, float route_scale,
                                                const uint32_t* cmask, int k0, int kp, int& id_out, float& w_out) {
-  constexpr int kPer = 16, kMaxP = 16;
+  constexpr int kPer = 16, kMaxP = 24;
   const int lane = threadIdx.x & 31;
   float sc[kPer], key[kPer];
 #pragma unroll

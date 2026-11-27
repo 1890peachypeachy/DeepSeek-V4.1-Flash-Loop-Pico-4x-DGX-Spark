@@ -30,7 +30,7 @@ void sparse_attn_dp_p(const uint16_t* q_pre, const int* pos, int rows, const flo
 // across 32 query heads simultaneously.
 void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                         attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out,
-                        cudaStream_t s, int win_lo = 0);
+                        cudaStream_t s, int win_lo = 0, bool out_fp8 = false);
 
 // ---- indexer (prefill_index.cu) ---------------------------------------------------------------------
 // attn::index_score's dense scan (one part) for many rows, bit-identical: keys[r][i] for positions
