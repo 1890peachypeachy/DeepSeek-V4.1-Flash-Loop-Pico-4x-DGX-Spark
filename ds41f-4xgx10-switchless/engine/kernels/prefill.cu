@@ -705,10 +705,16 @@ __global__ void __launch_bounds__(1024) k_moe_bucket(const int* __restrict__ idx
   pdl_wait();
   for (int i = e; i < ndone; i += 1024) done[i] = 0;
   __syncthreads();
+  const int ngroups = ndone / kColBlocks;
   for (int i = e; i < P; i += 1024) {
     const int x = idx[i];
-    const unsigned peers = __match_any_sync(__activemask(), x);
-    if (lane == __ffs(peers) - 1) atomicAdd(&sc[x], __popc(peers));
+    if (x >= 0) {
+      const unsigned peers = __match_any_sync(__activemask(), x);
+      if (lane == __ffs(peers) - 1) atomicAdd(&sc[x], __popc(peers));
+    } else if (ngroups > 0) {
+      const int grp = (i / kTopK) / kGroupRows;
+      for (int cb = 0; cb < kColBlocks; ++cb) atomicAdd(&done[cb * ngroups + grp], 1);
+    }
   }
   __syncthreads();
   const int c = sc[e];
@@ -772,6 +778,10 @@ __global__ void k_moe_scatter(const int* __restrict__ idx, const float* __restri
   // one atomic per group of lanes with the same expert; a pick's place inside its bucket does not
   // change any result
   const int e = idx[i];
+  if (e < 0) {
+    pos_of[i] = -1;
+    return;
+  }
   const unsigned peers = __match_any_sync(__activemask(), e);
   const int leader = __ffs(peers) - 1;
   int pos = 0;
@@ -1014,6 +1024,7 @@ __device__ void combine_group(const MoePArgs& a, int cb, int grp) {
       float s[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
       for (int k = 0; k < kTopK; ++k) {
+        if (pos[k] < 0) continue;
         const uint4 v = __ldcg(reinterpret_cast<const uint4*>(a.dout + (size_t)pos[k] * kDimP + c0));
         const uint32_t* vv = &v.x;
 #pragma unroll
@@ -1350,6 +1361,7 @@ __global__ void __launch_bounds__(128) k_moe_combine(MoePArgs a) {
     float s[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int k = 0; k < kTopK; ++k) {
+      if (pos[k] < 0) continue;
       const uint4 v = ldg128<H>(a.dout + (size_t)pos[k] * kDimP + 8 * c, pol_s);
       const uint32_t* vv = &v.x;
 #pragma unroll
