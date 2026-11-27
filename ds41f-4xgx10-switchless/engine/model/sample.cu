@@ -112,7 +112,7 @@ template <int RB>
 __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const float* logits, int vocab0,
                                                      const StepIn* in, const uint32_t* ctl, SampleOut* outs,
                                                      int32_t* fb, uint32_t* counter, SpecState* ss, float relax,
-                                                     float lpmin, float relax_maxt) {
+                                                     float lpmin, float relax_maxt, float relax_tgap) {
   __shared__ float sv[32];
   __shared__ int si[32];
   __shared__ int hist[257];
@@ -376,7 +376,8 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       if (relax_row && (!greedy || tok == Mi)) {
         float D = -INFINITY;
         for (int r = 0; r < kRanks; ++r) D = fmaxf(D, all_[r].dl);
-        if (D > -INFINITY && M - D <= relax && D * invT - logZ >= lpmin) {
+        const bool pass_floor = (greedy || !(relax_tgap > 0.f)) ? (D * invT - logZ >= lpmin) : (M - D <= relax_tgap);
+        if (D > -INFINITY && M - D <= relax && pass_floor) {
           const int d = in->tokens[b + 1];
           if (d != tok) tok = d, val = D, lp = D * invT - logZ;
         }
@@ -461,23 +462,27 @@ void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const S
     const char* e = getenv("DSGB10_RELAX_MAXT");
     return e && atof(e) > 0. ? (float)atof(e) : 0.f;
   }();
+  static const float relax_tgap = [] {
+    const char* e = getenv("DSGB10_RELAX_TGAP");
+    return e && atof(e) > 0. ? (float)atof(e) : 0.f;
+  }();
   static const float relax = [] {
     const char* e = getenv("DSGB10_RELAX");
     float v = e ? (float)atof(e) : 0.f;
     if (!(v > 0.f) && lpmin > -INFINITY) v = INFINITY;
-    if (v > 0.f) fprintf(stderr, "sample: DSGB10_RELAX=%g DSGB10_RELAX_P lp>=%g maxT=%g: one-session drafts accepted near the max (lossy)\n", v, lpmin, relax_maxt);
+    if (v > 0.f) fprintf(stderr, "sample: DSGB10_RELAX=%g DSGB10_RELAX_P lp>=%g maxT=%g tgap=%g: one-session drafts accepted near the max (lossy)\n", v, lpmin, relax_maxt, relax_tgap);
     return v;
   }();
   if (kBytes<kMaxRows> > ch.cap) die("sample: %u bytes exceed the channel's %u", kBytes<kMaxRows>, ch.cap);
   if (max_rows == kLowRows)
     attn::launch(k_sample<kLowRows>, dim3(kLowRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs, fb,
-                 counter, ss, relax, lpmin, relax_maxt);
+                 counter, ss, relax, lpmin, relax_maxt, relax_tgap);
   else if (max_rows == kDecodeRows)
     attn::launch(k_sample<kDecodeRows>, dim3(kDecodeRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs,
-                 fb, counter, ss, relax, lpmin, relax_maxt);
+                 fb, counter, ss, relax, lpmin, relax_maxt, relax_tgap);
   else if (max_rows == kMaxRows)
     attn::launch(k_sample<kMaxRows>, dim3(sample_grid<kMaxRows>()), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl,
-                 outs, fb, counter, ss, relax, lpmin, relax_maxt);
+                 outs, fb, counter, ss, relax, lpmin, relax_maxt, relax_tgap);
   else
     die("sample: max_rows %d (%d, %d or %d)", max_rows, kLowRows, kDecodeRows, kMaxRows);
 }

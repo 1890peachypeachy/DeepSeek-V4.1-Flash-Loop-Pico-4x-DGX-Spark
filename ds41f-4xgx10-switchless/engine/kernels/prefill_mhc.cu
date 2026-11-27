@@ -94,7 +94,8 @@ __global__ void hc_fn_parts_kernel(const float* __restrict__ fn, uint32_t* __res
   const int n = kFnPairs * 32 * kFnU32;
   for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += gridDim.x * blockDim.x) {
     const int i = idx % kFnU32, lane = (idx / kFnU32) % 32, pair = idx / (kFnU32 * 32);
-    const int u = i / 18, nt = (i % 18) / 6, p = (i % 6) / 2, reg = i & 1;
+    // Part-outer layout: p=0 (hi) in words 0..11 (fr[0..2]), p=1 (mid) in 12..23 (fr[3..5]), p=2 (lo) in 24..35 (fr[6..8])
+    const int p = i / 12, rem = i % 12, u = rem / 6, nt = (rem % 6) / 2, reg = rem & 1;
     const int g = lane >> 2, t = lane & 3, o = 8 * nt + g, k = 16 * (2 * pair + u) + 2 * t + 8 * reg;
     uint32_t w = 0;
 #pragma unroll
@@ -108,7 +109,7 @@ __global__ void hc_fn_parts_kernel(const float* __restrict__ fn, uint32_t* __res
   }
 }
 
-template <int R, bool POST>
+template <int R, bool POST, int NP = 3>
 __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, int rows, int pfd) {
   constexpr int kBRows = R, kBStages = BSmem<R>::S, kMT = BSmem<R>::MT, kRowsP = 16 * kMT;
   constexpr int kSubBytes = kBRows * kBCols * 2;  // sub per block
@@ -150,12 +151,13 @@ __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, in
   // warp w takes copy w / 2, columns 32 (w & 1) .. + 31 of each block (a pair of k16 steps), both m16 tiles
   const int er = tid / kEPerRow, ec = tid % kEPerRow, pj = warp >> 1, ph = warp & 1;
   const bool erow = er < nr;
-  uint4 fr[kFnU4];  // the warp's parts for the current block
+  constexpr int kLoadU4 = NP * 3;
+  uint4 fr[kLoadU4];  // the warp's active parts for the current block (3 uint4s per part)
   auto fn_load = [&](int cb) {
     const uint4* fp = reinterpret_cast<const uint4*>(a.fn_parts) +
                       (size_t)((pj * kDim + cb * kBCols + ph * 32) >> 5) * kFnU4 * 32 + lane;
 #pragma unroll
-    for (int i = 0; i < kFnU4; ++i) fr[i] = __ldg(fp + i * 32);
+    for (int i = 0; i < kLoadU4; ++i) fr[i] = __ldg(fp + i * 32);
   };
   if (proj) fn_load(0);
   float acc[kMT][3][4] = {};
@@ -246,8 +248,8 @@ __global__ void __launch_bounds__(kBThreads) hc_boundary_kernel(HcBoundary a, in
 #pragma unroll
           for (int nt = 0; nt < 3; ++nt)
 #pragma unroll
-            for (int p = 2; p >= 0; --p)  // smallest part first
-              pa::mma_bf16(part[mt][nt], af, fw[((u * 3 + nt) * 3 + p) * 2], fw[((u * 3 + nt) * 3 + p) * 2 + 1]);
+            for (int p = NP - 1; p >= 0; --p)  // smallest part first
+              pa::mma_bf16(part[mt][nt], af, fw[((p * 2 + u) * 3 + nt) * 2], fw[((p * 2 + u) * 3 + nt) * 2 + 1]);
         }
 #pragma unroll
       for (int mt = 0; mt < kMT; ++mt)
@@ -554,7 +556,7 @@ __global__ void __launch_bounds__(kSThreads) hc_bsplit_kernel(HcBoundary a, int 
           for (int nt = 0; nt < 3; ++nt)
 #pragma unroll
             for (int p = 2; p >= 0; --p)
-              pa::mma_bf16(part[mt][nt], af, fw[((u * 3 + nt) * 3 + p) * 2], fw[((u * 3 + nt) * 3 + p) * 2 + 1]);
+              pa::mma_bf16(part[mt][nt], af, fw[((p * 2 + u) * 3 + nt) * 2], fw[((p * 2 + u) * 3 + nt) * 2 + 1]);
         }
 #pragma unroll
       for (int mt = 0; mt < kMT; ++mt)
@@ -740,21 +742,33 @@ constexpr bool kHcRowsByChunk = false;
 constexpr int kHcPrefetch = 0;
 int g_hc_rows = 0, g_hc_pf = -1;  // hc_boundary_tuning: 0 / -1 the defaults
 
-template <int R>
-void launch_boundary(const HcBoundary& a, int rows, int pfd, cudaStream_t s) {
+template <int R, int NP>
+void launch_boundary_np(const HcBoundary& a, int rows, int pfd, cudaStream_t s) {
   const size_t smem = sizeof(BSmem<R>);
   static bool attr = false;
   if (!attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(hc_boundary_kernel<R, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
-    CUDA_CHECK(cudaFuncSetAttribute(hc_boundary_kernel<R, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    CUDA_CHECK(cudaFuncSetAttribute(hc_boundary_kernel<R, true, NP>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    CUDA_CHECK(cudaFuncSetAttribute(hc_boundary_kernel<R, false, NP>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
     attr = true;
   }
   const dim3 grid((rows + R - 1) / R);
   if (a.sub)
-    hc_boundary_kernel<R, true><<<grid, kBThreads, smem, s>>>(a, rows, pfd);
+    hc_boundary_kernel<R, true, NP><<<grid, kBThreads, smem, s>>>(a, rows, pfd);
   else
-    hc_boundary_kernel<R, false><<<grid, kBThreads, smem, s>>>(a, rows, pfd);
+    hc_boundary_kernel<R, false, NP><<<grid, kBThreads, smem, s>>>(a, rows, pfd);
   CUDA_CHECK(cudaGetLastError());
+}
+template <int R>
+void launch_boundary(const HcBoundary& a, int rows, int pfd, cudaStream_t s) {
+  static const int np = [] {
+    const char* e = std::getenv("DSGB10_PF_MHC_PARTS");
+    int v = e ? std::atoi(e) : 3;
+    if (v < 1 || v > 3) v = 3;
+    return v;
+  }();
+  if (np == 1) launch_boundary_np<R, 1>(a, rows, pfd, s);
+  else if (np == 2) launch_boundary_np<R, 2>(a, rows, pfd, s);
+  else launch_boundary_np<R, 3>(a, rows, pfd, s);
 }
 float* g_split_scr = nullptr;  // hc_boundary_split: the partials (kSMaxRows rows) and a counter per row group
 int* g_split_cnt = nullptr;
