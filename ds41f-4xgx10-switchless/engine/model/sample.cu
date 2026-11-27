@@ -111,7 +111,8 @@ constexpr int sample_grid() { return RB < 16 ? RB : 16; }
 template <int RB>
 __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const float* logits, int vocab0,
                                                      const StepIn* in, const uint32_t* ctl, SampleOut* outs,
-                                                     int32_t* fb, uint32_t* counter, SpecState* ss, float relax, float lpmin) {
+                                                     int32_t* fb, uint32_t* counter, SpecState* ss, float relax,
+                                                     float lpmin, float relax_maxt) {
   __shared__ float sv[32];
   __shared__ int si[32];
   __shared__ int hist[257];
@@ -243,7 +244,8 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     __syncthreads();
     if (t == 0) {
       float dl = -INFINITY;
-      if (relax > 0.f && greedy && ss && in->spec == kSpecVerify && !in->sbatch && b + 1 < R) {
+      const bool relax_row = relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
+      if (relax_row && ss && in->spec == kSpecVerify && !in->sbatch && b + 1 < R) {
         const int d = in->tokens[b + 1];
         if (d >= vocab0 && d < vocab0 + kVocabPart) dl = logits[(size_t)b * kVocabPart + (d - vocab0)];
       }
@@ -370,10 +372,11 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       }
       // c1fast (DSGB10_RELAX, lossy, greedy one-session verify steps only): row b + 1's draft becomes row b's
       // token when its logit is within relax of the max, so the verdict accepts it
-      if (relax > 0.f && greedy && tok == Mi) {
+      const bool relax_row = relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
+      if (relax_row && (!greedy || tok == Mi)) {
         float D = -INFINITY;
         for (int r = 0; r < kRanks; ++r) D = fmaxf(D, all_[r].dl);
-        if (D > -INFINITY && M - D <= relax && D - logZ >= lpmin) {
+        if (D > -INFINITY && M - D <= relax && D * invT - logZ >= lpmin) {
           const int d = in->tokens[b + 1];
           if (d != tok) tok = d, val = D, lp = D * invT - logZ;
         }
@@ -454,23 +457,27 @@ void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const S
     const char* e = getenv("DSGB10_RELAX_P");
     return e && atof(e) > 0. ? (float)log(atof(e)) : -INFINITY;
   }();
+  static const float relax_maxt = [] {
+    const char* e = getenv("DSGB10_RELAX_MAXT");
+    return e && atof(e) > 0. ? (float)atof(e) : 0.f;
+  }();
   static const float relax = [] {
     const char* e = getenv("DSGB10_RELAX");
     float v = e ? (float)atof(e) : 0.f;
     if (!(v > 0.f) && lpmin > -INFINITY) v = INFINITY;
-    if (v > 0.f) fprintf(stderr, "sample: DSGB10_RELAX=%g DSGB10_RELAX_P lp>=%g: greedy one-session drafts accepted near the max (lossy)\n", v, lpmin);
+    if (v > 0.f) fprintf(stderr, "sample: DSGB10_RELAX=%g DSGB10_RELAX_P lp>=%g maxT=%g: one-session drafts accepted near the max (lossy)\n", v, lpmin, relax_maxt);
     return v;
   }();
   if (kBytes<kMaxRows> > ch.cap) die("sample: %u bytes exceed the channel's %u", kBytes<kMaxRows>, ch.cap);
   if (max_rows == kLowRows)
     attn::launch(k_sample<kLowRows>, dim3(kLowRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs, fb,
-                 counter, ss, relax, lpmin);
+                 counter, ss, relax, lpmin, relax_maxt);
   else if (max_rows == kDecodeRows)
     attn::launch(k_sample<kDecodeRows>, dim3(kDecodeRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs,
-                 fb, counter, ss, relax, lpmin);
+                 fb, counter, ss, relax, lpmin, relax_maxt);
   else if (max_rows == kMaxRows)
     attn::launch(k_sample<kMaxRows>, dim3(sample_grid<kMaxRows>()), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl,
-                 outs, fb, counter, ss, relax, lpmin);
+                 outs, fb, counter, ss, relax, lpmin, relax_maxt);
   else
     die("sample: max_rows %d (%d, %d or %d)", max_rows, kLowRows, kDecodeRows, kMaxRows);
 }

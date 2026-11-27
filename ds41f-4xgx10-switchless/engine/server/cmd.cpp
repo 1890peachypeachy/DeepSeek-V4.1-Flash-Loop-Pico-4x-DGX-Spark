@@ -214,7 +214,11 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     const char* v = getenv("DSGB10_RELAX_THRESH");
     return v ? (float)atof(v) : -1.f;
   }();
-  const bool rgate = relax_thresh >= 0.f && !(c.sp.temperature > 0.f);
+  static const float relax_maxt = [] {
+    const char* v = getenv("DSGB10_RELAX_MAXT");
+    return v && atof(v) > 0. ? (float)atof(v) : 0.f;
+  }();
+  const bool rgate = relax_thresh >= 0.f && (!(c.sp.temperature > 0.f) || (relax_maxt > 0.f && c.sp.temperature <= relax_maxt));
   // stack4: DSGB10_CF_ALPHA=A scales the one-session gate's threshold (the confidence MLP's calibration differs from the
   // shipped head's; a threshold only decides which drafts are verified, never a token)
   static const float cf_alpha = getenv("DSGB10_CF_ALPHA") ? (float)atof(getenv("DSGB10_CF_ALPHA")) : 1.f;

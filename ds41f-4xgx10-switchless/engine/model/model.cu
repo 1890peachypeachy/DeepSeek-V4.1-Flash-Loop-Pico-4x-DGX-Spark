@@ -1301,7 +1301,8 @@ __global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x,
 // writes the surviving CTAs' logits. A forced step, or a threshold or norm that is not finite, sets every CTA.
 __global__ void __launch_bounds__(1024) k_cert_mask(const float* C, const float* B, const float* xn,
                                                     const comm::ArgMax* g, int R, float* logits, uint8_t* mask,
-                                                    uint32_t* stats, int force) {
+                                                    uint32_t* stats, int force, const ops::StepIn* in_d, int vocab0,
+                                                    bool relax_ok) {
   const int b = blockIdx.x, t = threadIdx.x;
   if (b >= R) return;
   const float T = g[b].v, n = xn[b];
@@ -1311,8 +1312,12 @@ __global__ void __launch_bounds__(1024) k_cert_mask(const float* C, const float*
   const float* c = C + (size_t)b * kVocabPart;
   float* l = logits + (size_t)b * kVocabPart;
   for (int i = t; i < kVocabPart; i += 1024) {
-    l[i] = -INFINITY;
+    l[i] = relax_ok ? c[i] : -INFINITY;
     if (all || !(c[i] + n * B[i] + 1e-3f < T)) mask[i / kCertRowsCta] = 1;
+  }
+  if (relax_ok && t == 0 && in_d && in_d->spec == ops::kSpecVerify && !in_d->sbatch && b + 1 < R) {
+    const int d = in_d->tokens[b + 1];
+    if (d >= vocab0 && d < vocab0 + kVocabPart) mask[(d - vocab0) / kCertRowsCta] = 1;
   }
 }
 // DSGB10_CERT_CHECK: row b's maximum and its lowest id in the certified logits against the full head's (l2). The token
@@ -1376,7 +1381,8 @@ void Model::Impl::cert_head(int R) {
                (const float*)cert.B, R, kVocabPart * rank, cert.xn, cert.cand, cert.mask, cert.stats, cert.bscale);
   comm::argmax_rows(ch, cert.cand, cert.gcand, kCertRows, st);  // COLLECTIVE: each row's threshold over the ranks
   attn::launch(k_cert_mask, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)cert.clog, (const float*)cert.B,
-               (const float*)cert.xn, (const comm::ArgMax*)cert.gcand, R, logits, cert.mask, cert.stats, cert.force);
+               (const float*)cert.xn, (const comm::ArgMax*)cert.gcand, R, logits, cert.mask, cert.stats, cert.force,
+               (const ops::StepIn*)in_d, kVocabPart * rank, cert.relax_ok);
   dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, logits, chead, cert.mask, st);
   if (cert.check) {
     dsk::gemv_bf16x_norm(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, cert.logits2, nullptr, chead, st);
@@ -1392,7 +1398,7 @@ void Model::Impl::cert_head(int R) {
 void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const uint8_t* s) {
   const char* e = getenv("DSGB10_CERT");
   if (!e || atoi(e) == 0) return;
-  if (getenv("DSGB10_RELAX") || getenv("DSGB10_RELAX_P")) die("model: DSGB10_CERT with a relaxed accept");
+  cert.relax_ok = getenv("DSGB10_RELAX") != nullptr || getenv("DSGB10_RELAX_P") != nullptr;
   double* acc = dalloc<double>((size_t)3 * kVocabPart);
   CUDA_CHECK(cudaMemsetAsync(acc, 0, (size_t)3 * kVocabPart * 8, st));
   dspark::head_fp8_bound(head_raw, q, s, acc, st);
@@ -1424,8 +1430,8 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
   cert.bscale = getenv("DSGB10_CERT_BSCALE") ? (float)atof(getenv("DSGB10_CERT_BSCALE")) : 1.f;
   if (!(cert.bscale >= 1.f)) die("model: DSGB10_CERT_BSCALE below 1");
   cert.on = true;
-  std::fprintf(stderr, "cert: rank %d: certified head on (FP8 coarse read; bound mean %.4f max %.4f; check %d force %d bscale %g)\n",
-               rank, sum / kVocabPart, mx, (int)cert.check, cert.force, cert.bscale);
+  std::fprintf(stderr, "cert: rank %d: certified head on (FP8 coarse read; bound mean %.4f max %.4f; check %d force %d bscale %g relax_ok %d)\n",
+               rank, sum / kVocabPart, mx, (int)cert.check, cert.force, cert.bscale, (int)cert.relax_ok);
 }
 
 void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {

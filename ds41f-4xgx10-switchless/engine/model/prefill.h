@@ -91,7 +91,7 @@ struct Prefill {
   uint8_t *shq_dp = nullptr, *shs_dp = nullptr;  // dp_sh intermediate [Q][2304], scales
   bf16* sh_sub = nullptr;                        // dp_sh output [Q][5120]
   cudaStream_t cs = nullptr;  // the reduce-scatters of the column groups (high priority)
-  cudaEvent_t ev_grp[16]{}, ev_rs_done[2]{}, ev_cs;
+  cudaEvent_t ev_grp[24]{}, ev_rs_done[2]{}, ev_cs;
   int32_t* tok_h;  // pinned staging of the chunk's tokens
   // CED: this rank's records of the positions kept (its own rows of them), every rank's (the replay's
   // all-gather); per slot the position (-1: none) and the rank whose row it was; the end of the last

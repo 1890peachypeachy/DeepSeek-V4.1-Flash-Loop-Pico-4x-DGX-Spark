@@ -59,8 +59,8 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     p.dp_sh = sh_e && std::atoi(sh_e) != 0;
     const char* at_e = std::getenv("DSGB10_PF_MOE_AT");
     p.moe_at = at_e ? std::atoi(at_e) : 0;
-    if (p.moe_at && p.moe_at != 4 && p.moe_at != 5 && p.moe_at != 8 && p.moe_at != 10)
-      die("DSGB10_PF_MOE_AT=%d: must be 0, 4, 5, 8, or 10", p.moe_at);
+    if (p.moe_at && p.moe_at != 4 && p.moe_at != 5 && p.moe_at != 8 && p.moe_at != 10 && p.moe_at != 20)
+      die("DSGB10_PF_MOE_AT=%d: must be 0, 4, 5, 8, 10, or 20", p.moe_at);
     const char* atb_e = std::getenv("DSGB10_PF_MOE_AT_BF16");
     p.moe_at_bf16 = atb_e && std::atoi(atb_e) != 0;
     const char* bf_e = std::getenv("DSGB10_PF_MOE_BF16RS");
