@@ -187,6 +187,8 @@ void gemv_mxf4(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, c
                __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st);
 void gemv_mxf4_woa(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
                    int group_rows, uint8_t* oq, uint8_t* os, GemvCfg cfg, cudaStream_t st);
+// Wave 5C: BF16-L2 -> FP8-L1 startup quantizer (for DSGB10_DEC_GATE=1).
+void quant_bf16_l2_to_fp8_l1(const uint8_t* W16, uint8_t* W8, uint8_t* S8, int N, int K, cudaStream_t st);
 // Wave 5B: 488-TFLOPS Blackwell MXFP4 x MXFP4 prefill GEMM (linear-nibble xq4 + L3 MXFP4 weights).
 void gemm_mxf4_k64_p(const uint8_t* xq4, const uint8_t* xs4, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
                      __nv_bfloat16* y, cudaStream_t st);

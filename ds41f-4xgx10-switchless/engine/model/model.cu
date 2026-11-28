@@ -290,6 +290,8 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   oq = dalloc<uint8_t>((size_t)R * kOPart);
   os = dalloc<uint8_t>((size_t)R * kOPart / 32);
   if (const char* e = getenv("DSGB10_DEC_FP4")) dec_fp4 = atoi(e);
+  if (const char* e = getenv("DSGB10_DEC_GATE")) dec_gate = atoi(e);
+  if (rank == 0 && dec_gate) std::printf("model: rank 0: DSGB10_DEC_GATE=%d (L2..L%d)\n", dec_gate, kLayers - 2);
   if (rank == 0 && dec_fp4)
     std::printf("model: rank 0: DSGB10_DEC_FP4=%d (sh=%d wob=%d woa=%d wqb=%d)\n", dec_fp4, (dec_fp4 & 1) != 0,
                 (dec_fp4 & 2) != 0, (dec_fp4 & 4) != 0, (dec_fp4 & 8) != 0);
@@ -464,6 +466,11 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       tile8(p + "ffn.gate.weight", g, kGatePart, kDim * 2, Layout::L2);
       w.gate = dalloc<uint8_t>((size_t)kExperts * kDim * 2);
       comm::allgather(ch, g, w.gate, (size_t)kGatePart * kDim * 2, st);
+      if (dec_gate == 1 && L >= 2 && L < kLayers - 1) {
+        w.gate_8 = dalloc<uint8_t>((size_t)kExperts * kDim);
+        w.gate_8s = dalloc<uint8_t>((size_t)(kExperts / 32) * (kDim / 32));
+        dsk::quant_bf16_l2_to_fp8_l1(w.gate, w.gate_8, w.gate_8s, kExperts, kDim, st);
+      }
       w.gate_bias = reinterpret_cast<const float*>(need(p + "ffn.gate.bias", DType::F32, {kExperts}));
       if (const dsw::DeviceTensor* vl = wf.find(p + "ffn.gate.bias_vl"))  // vision (prefill of image spans only)
         if (vl->dtype == DType::F32 && vl->ndim == 1 && vl->shape[0] == kExperts)
@@ -942,7 +949,9 @@ void Model::Impl::l2pf(int win, int L, int R) {
        {oa4 ? (size_t)kOPart * kWoaK / 2 : (size_t)kOPart * kWoaK, oa4 ? (size_t)kOPart * kWoaK / 32 : s8(kOPart, kWoaK)}},
       {{ob4 ? w.wob_4 : w.wob, ob4 ? w.sob_4 : w.sob},
        {ob4 ? (size_t)kDim * kOPart / 2 : (size_t)kDim * kOPart, ob4 ? (size_t)kDim * kOPart / 32 : s8(kDim, kOPart)}},
-      {{w.gate}, {(size_t)kExperts * kDim * 2}},
+      {{(R <= dsk::kLowRows && w.gate_8) ? w.gate_8 : w.gate, (R <= dsk::kLowRows && w.gate_8) ? w.gate_8s : nullptr},
+       {(R <= dsk::kLowRows && w.gate_8) ? (size_t)kExperts * kDim : (size_t)kExperts * kDim * 2,
+        (R <= dsk::kLowRows && w.gate_8) ? (size_t)(kExperts / 32) * (kDim / 32) : 0}},
       // the shared expert (FP8 or MXFP4 when DSGB10_DEC_FP4 bit 1 is set)
       {{sh4 ? w.moe.sh_w1_4 : w.moe.sh_w1, sh4 ? w.moe.sh_s1_4 : w.moe.sh_s1,
         sh4 ? w.moe.sh_w3_4 : w.moe.sh_w3, sh4 ? w.moe.sh_s3_4 : w.moe.sh_s3},
@@ -1007,6 +1016,9 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   } else if (R > dsk::kLowRows && unfused16()) {  // night: the gate on the normed rows (y is free after the attention)
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
     dsk::gemv_bf16(y, R, w.gate, kExperts, kDim, gl, nullptr, cgate, false, st);
+  } else if (R <= dsk::kLowRows && w.gate_8) {
+    dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
+    dsk::gemv_fp8w_f32(y, R, w.gate_8, w.gate_8s, kExperts, kDim, gl, cgate, st);
   } else {
     dsk::gemv_bf16_norm(yraw, w.ffn_norm, kNormEps, R, w.gate, kExperts, kDim, gl, nullptr, cgate, st, yq, ys);
   }

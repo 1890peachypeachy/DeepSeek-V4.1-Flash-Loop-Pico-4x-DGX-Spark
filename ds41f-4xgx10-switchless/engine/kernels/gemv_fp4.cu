@@ -218,6 +218,30 @@ __global__ void __launch_bounds__(256) k_quant_fp8_to_mxf4_l3(const uint8_t* __r
 
 // MXFP8 activations x L3 MXFP4 weights GEMV (M <= kLowRows = 8) using 244-TFLOPS mma_e4m3_e2m1.
 // Each warp owns MT tiles of 16 rows (rows_cta = wn * 16 * MT). kWoa=true: block-diagonal wo_a with fused act_quant out.
+__global__ void __launch_bounds__(256) k_quant_bf16_l2_to_fp8_l1(const uint8_t* __restrict__ W16,
+                                                                 uint8_t* __restrict__ W8, uint8_t* __restrict__ S8,
+                                                                 int N, int K) {
+  const int blk = (blockIdx.x * 256 + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+  const int KB = K / 32;
+  if (blk >= (N / 32) * KB) return;
+  const int n0 = (blk / KB) * 32, k = (blk % KB) * 32 + lane;
+  float v[32], amax = 0.f;
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    const int n = n0 + i;
+    const size_t off = ((size_t)(n / 8) * KB + (k / 32)) * 512 + (n & 7) * 64 + (k & 31) * 2;
+    v[i] = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(W16 + off));
+    amax = fmaxf(amax, fabsf(v[i]));
+  }
+  const uint32_t e = act_scale_byte(warp_max(amax));
+#pragma unroll
+  for (int i = 0; i < 32; ++i) {
+    const int n = n0 + i;
+    W8[((size_t)(n / 8) * (K / 64) + k / 64) * 512 + (n & 7) * 64 + (k & 63)] = (uint8_t)quant_e4m3(v[i], e);
+  }
+  if (lane == 0) S8[blk] = (uint8_t)e;
+}
+
 template <int MT, bool kWoa>
 __global__ void __launch_bounds__(512) k_gemv_mxf4(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                                                    int M, const uint8_t* __restrict__ W4,
@@ -341,6 +365,13 @@ void quant_fp8_to_mxf4_l3(const uint8_t* W8, const uint8_t* S8, uint8_t* W4, uin
   const size_t total_warps = (size_t)N * (K / 32);
   const unsigned blocks = (unsigned)((total_warps + 7) / 8);
   k_quant_fp8_to_mxf4_l3<<<blocks, 256, 0, st>>>(W8, S8, W4, S4, N, K);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void quant_bf16_l2_to_fp8_l1(const uint8_t* W16, uint8_t* W8, uint8_t* S8, int N, int K, cudaStream_t st) {
+  if (N % 32 || K % 64) die("quant_bf16_l2_to_fp8_l1: N=%d K=%d", N, K);
+  const unsigned blocks = (unsigned)(((size_t)(N / 32) * (K / 32) + 7) / 8);
+  k_quant_bf16_l2_to_fp8_l1<<<blocks, 256, 0, st>>>(W16, W8, S8, N, K);
   CUDA_CHECK(cudaGetLastError());
 }
 
