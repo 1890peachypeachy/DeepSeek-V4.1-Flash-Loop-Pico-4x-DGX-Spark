@@ -2,8 +2,8 @@
 
 `start.sh` exposes two tested presets via `PROFILE` in `.env`:
 
-- **`PROFILE=max-speed`** *(default)* — Maximum prefill (`14.5K tok/s`) and decode (`147.6 chat / 224.7–258.5 code / 544.4 16-user`), verified across the full 5-section benchmark (`95%` Thinking-ON hard quality, `91.4%` RULER 16K–256K, `95%` tool schema, `3/3` CLEAN @ 8K+, `0.036` nats prefill KL).
-- **`PROFILE=lossless`** — Strictly exact FP16/BF16 attention & decode (`0.0000` KL, `1.1184` perplexity vs reference) while keeping all 100% lossless wins (`DSGB10_RING_DIRECT=3` hairpin, `DSGB10_PF_DP=1`, `DSGB10_PF_SH=1`, `DSGB10_PF_ATTN32=1`, external `--draft-weights`, and `12.00 GiB` session store).
+- **`PROFILE=max-speed`** *(default)* — Maximum prefill (`16.1–16.4K tok/s`) and decode (`158.0 chat / 259.0–287.5 code / 708.6 32-user OFF / 674.7 32-user ON`), verified across the full 5-section + IQ benchmark (`83.0%` MMLU-Pro 200, `97.5%` GSM8K 200, `95.7%` HumanEval 164, `100%` RULER MN/QA 16K–256K, `100%` JSON/tools, `6/6` Spot OFF & ON, `0.0467` nats prefill KL).
+- **`PROFILE=lossless`** — Strictly exact FP16/BF16 attention & decode (`0.0000` KL, `1.1184` perplexity vs reference) while keeping all 100% lossless wins (`DSGB10_RING_DIRECT=3` hairpin, `DSGB10_PF_DP=1`, `DSGB10_PF_SH=1`, `DSGB10_PF_ATTN32=1`, `--slots 32`, `DSGB10_WIDE=128`, `DSGB10_BATCH_PREFILL=512,4`, external `--draft-weights`, and `12.00 GiB` session store).
 
 ## Flag Comparison
 
@@ -13,8 +13,11 @@
 | **Prefill DP** | `DSGB10_PF_DP` / `PF_SH` | `1` / `1` | `1` / `1` | 100% lossless row-sharded DP=4 attention + overlapped shared expert |
 | **Prefill QK** | `DSGB10_PF_ATTN32` | `3` | `1` | `3` = Blackwell 488-TFLOPS NVFP4 sparse QK + FP8 window QK (`0.036` nats KL); `1` = exact FP16 |
 | **Prefill `wo_a`** | `DSGB10_PF_WOA_FP8` | `1` | unset | `1` = fused MXFP8 attn out + 244-TFLOPS FP8 `wo_a` (`36.5 → 17.8 ms/chunk`) |
+| **Prefill MoE FP4** | `DSGB10_PF_MOE_FP4` | `1` | unset | `1` = 488-TFLOPS MXFP4 MoE prefill + half-size MXFP4 `agF` (`14.5K → 16.4K tok/s`) |
 | **Prefill MoE** | `DSGB10_PF_MOE_AT` / `AT_BF16` / `BF16RS` | `10` / `1` / `1` | `0` / unset / unset | L2-resident BF16 atomic strip combine + BF16 RS wire |
 | **Prefill mHC** | `DSGB10_PF_MHC_PARTS` | `1` | unset | 1-part mHC boundary |
+| **Decode Dense FP4** | `DSGB10_DEC_FP4` / `DEC_FP4_SKIP` | `15` / `2` | unset | Startup GPU MSE-optimal MXFP4 L3 dense decode (`sh+wob+woa+wqb`, layers `0,1,39` exact FP8; `-3.9 ms`/8-row verify step) |
+| **Slots & Batch Prefill** | `--slots` / `DSGB10_WIDE` / `BATCH_PREFILL` | `32` / `128` / `512,4` | `32` / `128` / `512,4` | 100% lossless: 4× 1M + 28× 128K slots, 128-row wide spec buckets, parallel short-prompt prefill |
 | **Confidence Gate** | `DSGB10_CF_MLP` | `cfmlp_wave3.bin` | `cfmlp_cml.bin` | Wave-3 recalibrated MLP (`Val BCE 0.371`) vs upstream gate |
 | **Draft Depth** | `DSGB10_DRAFT_MAX` / `DRAFT_DYN` | `7` / `3` | `7` / `5` | Speculative tree depth & dynamic cutoff |
 | **Relaxed Spec** | `DSGB10_RELAX_P` / `THRESH` / `MAXT` / `TGAP` | `0.005` / `0.05` / `0.25` / `1.8` | unset | High-probability relaxed draft acceptance under `CERT=1` |
