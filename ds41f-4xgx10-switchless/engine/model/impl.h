@@ -185,7 +185,7 @@ struct Model::Impl {
   // captured steps: one graph per (rows, context bucket), captured on first use (up to kMaxRows rows: a row
   // count never used costs nothing); a row count runs eagerly once first
   std::map<std::pair<int, int>, cudaGraphExec_t> graphs;
-  bool warm[kMaxRows + 1] = {};
+  bool warm[kMaxRows + 1][2] = {};
   // side streams: the mHC mixes (sa); the window/compressed KV writes and the indexer's head weights (sb)
   cudaStream_t sa = nullptr, sb = nullptr;
   cudaEvent_t ev_fork, ev_join[2];
@@ -317,7 +317,7 @@ struct Model::Impl {
   void forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
   // its rows through the model: the embedding to this rank's logits (and kFlagLogits' gather)
   void forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
-  cudaGraphExec_t graph(int R, int ctx);  // captured on first use
+  cudaGraphExec_t graph(int R, int ctx, bool nohead = false);  // captured on first use
   uint64_t launch(int R, int pos0, const int32_t* tokens, const Sampling& sp, uint32_t flags, Sink* sink);
   uint64_t launch_batch(const Batch& b);
   void engram_late_batch(const int32_t* tokens);

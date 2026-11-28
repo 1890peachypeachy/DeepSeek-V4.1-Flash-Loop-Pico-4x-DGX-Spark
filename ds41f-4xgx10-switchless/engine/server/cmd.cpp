@@ -691,6 +691,7 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
   for (;;) {
     model::Batch b;
     int ent[model::kMaxRows] = {};  // row r's entry
+    bool any_last = false;
     for (int k = 0; k < n; ++k) {
       const int rows = std::min(G, e[k].max_new - fed[k]);
       if (rows <= 0) continue;
@@ -706,9 +707,10 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
         ent[r] = k;
       }
       fed[k] += rows;
+      if (fed[k] == e[k].max_new) any_last = true;
     }
     if (!b.R) break;
-    b.flags = c.flags;
+    b.flags = (c.flags & model::kFlagNoHead) ? (any_last ? (c.flags & ~model::kFlagNoHead) : c.flags) : c.flags;
     b.sink = sink;
     wd.started = now_s();
     const model::SampleOut& o = m.wait(m.launch_batch(b));

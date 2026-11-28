@@ -647,7 +647,7 @@ class RingComm final : public dspark::Comm {
   cudaStream_t pf_s_ = nullptr;
   cudaEvent_t pf_fork_ = nullptr, pf_join_ = nullptr;
   bool pf_used_ = false;
-  static constexpr uint32_t kBlock = 131072;  // wide64: the one-pass drafter's 80 rows of wq_a + wkv (72 KB)
+  static constexpr uint32_t kBlock = 262144;  // wide128: the one-pass drafter's 160 rows of wq_a + wkv (144 KB)
   comm::DevChannel ch_;
   uint32_t *send_, *recv_;
   float* f32_;

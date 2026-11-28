@@ -118,6 +118,7 @@ enum : uint32_t {
   kFlagLogits = 4,     // all-gather the full logits; rank 0 hands them to Sink::logits
   kFlagInjectSub = 8,  // also the FFN's input stream (mid), after it was dumped
   kFlagProfile = 16,   // every rank starts the CUDA profiler's capture range (nsys) before this step
+  kFlagNoHead = 32,    // Wave 5A: skip LM head + sampler collective (intermediate batch_tf prefill steps)
 };
 
 // Rank 0's view into a step (eager steps only), for the golden comparison.

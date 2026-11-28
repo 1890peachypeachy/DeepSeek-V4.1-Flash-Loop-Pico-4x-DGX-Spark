@@ -1131,6 +1131,7 @@ class Server {
     bc.rows = G;
     bc.n = N;
     bc.slot = e[0].slot;
+    bc.flags = model::kFlagNoHead;
     issue(bc);
     bcast_tf(ring_, bc, e, toks, 0);
 

@@ -1216,11 +1216,12 @@ uint64_t Model::Impl::run_step(uint64_t n, int R, int ctx, uint32_t flags, Sink*
   if (rank == 0 && sink) eager |= flags & kFlagDump;
   const int slot = (int)(n % ops::kOutSlots);
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
-  if (opt.graphs && !eager && warm[R]) {
-    CUDA_CHECK(cudaGraphLaunch(graph(R, ctx), st));
+  const bool nh = (flags & kFlagNoHead) != 0;
+  if (opt.graphs && !eager && warm[R][nh]) {
+    CUDA_CHECK(cudaGraphLaunch(graph(R, ctx, nh), st));
   } else {
     forward(R, ctx, flags, sink, pos0);
-    warm[R] = true;  // the kernels' one-time setup (smem attributes) has run outside a capture
+    warm[R][nh] = true;  // the kernels' one-time setup (smem attributes) has run outside a capture
   }
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
   n_steps = n + 1;
@@ -1280,8 +1281,8 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   return o;
 }
 
-cudaGraphExec_t Model::Impl::graph(int R, int ctx) {
-  const auto key = std::make_pair(R, ctx);
+cudaGraphExec_t Model::Impl::graph(int R, int ctx, bool nohead) {
+  const auto key = std::make_pair(nohead ? -R : R, ctx);
   const auto it = graphs.find(key);
   if (it != graphs.end()) return it->second;
   cudaGraph_t g;
@@ -1290,7 +1291,7 @@ cudaGraphExec_t Model::Impl::graph(int R, int ctx) {
   // DSGB10_TF_SESSROWS): a wide given step runs what the batch step graph's solo bodies run. Never set in serve.
   static const bool tf_solo = getenv("DSGB10_TF_SOLO") && atoi(getenv("DSGB10_TF_SOLO")) > 0;
   g_xbody = tf_solo && exact_solo() && R > kDecodeRows;
-  forward(R, ctx, 0, nullptr, 0);
+  forward(R, ctx, nohead ? kFlagNoHead : 0, nullptr, 0);
   g_xbody = false;
   CUDA_CHECK(cudaStreamEndCapture(st, &g));
   cudaGraphExec_t e;
@@ -1303,8 +1304,12 @@ cudaGraphExec_t Model::Impl::graph(int R, int ctx) {
 void Model::Impl::forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {
   ops::step_in(in_h, in_ctr, fb, in_d, st);
   forward_rows(R, ctx, flags, sink, pos0);
-  // the sampler's grid by the row budget: a step of at most 8 rows launches what it did before B4
-  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, ops::row_budget(R));
+  if (flags & kFlagNoHead) {
+    ops::stamp_nohead(in_d, out_h, st);
+  } else {
+    // the sampler's grid by the row budget: a step of at most 8 rows launches what it did before B4
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, ops::row_budget(R));
+  }
 }
 
 // ---- stack4: the certified head ------------------------------------------------------------------------------------
@@ -1530,6 +1535,7 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
     dump(sink, -1, "final_pre_norm", pos0, R, yraw, kDim * 2);
     dump(sink, -1, "final_hidden", pos0, R, hfin, kDim * 2);
   }
+  if ((flags & kFlagNoHead) && !(flags & kFlagLogits)) return;
   // wide64: DSGB10_HEADG (default on; 0: off) runs a wide step's head in one read of the weights (the coded-head
   // GEMM, dsk::gemv_bf16_norm_rows: the same bits as the 16-row groups below)
   static const bool headg = !getenv("DSGB10_HEADG") || atoi(getenv("DSGB10_HEADG")) != 0;

@@ -509,6 +509,21 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
 
 }  // namespace
 
+__global__ void k_stamp_nohead(const StepIn* in, SampleOut* outs) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) return;
+  SampleOut& o = outs[in->step % kOutSlots];
+  o.rows = in->rows;
+  o.ctl = 0;
+  o.n_top = 0;
+  __threadfence_system();
+  st_release_sys_u32(&o.seq, in->step + 1);
+}
+
+void stamp_nohead(const StepIn* in, SampleOut* outs, cudaStream_t s) {
+  k_stamp_nohead<<<1, 1, 0, s>>>(in, outs);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint64_t* ctl,
             SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss, int max_rows) {
   // c1fast: DSGB10_RELAX=G (logit gap) and/or DSGB10_RELAX_P=P (the draft's probability floor); either on turns the
