@@ -1,0 +1,30 @@
+{
+  "n_prompts": 12,
+  "lossless_tokens": 2292,
+  "wave3_tokens": 2291,
+  "lossless_mean_nll": 0.11188,
+  "wave3_mean_nll": 0.39796,
+  "lossless_perplexity": 1.1184,
+  "wave3_perplexity": 1.4888,
+  "perplexity_delta": 0.3704,
+  "perplexity_rel_pct": 33.12,
+  "matched_prefix_kl_nats": 0.14899,
+  "matched_prefix_tokens": 88,
+  "prefill_first_tok_kl_nats": 0.036,
+  "exact_prefix_match_mean_tok": 6.3,
+  "exact_prefix_match_per_prompt": [
+    3,
+    9,
+    3,
+    3,
+    6,
+    7,
+    6,
+    8,
+    4,
+    10,
+    9,
+    8
+  ],
+  "position_token_agree_pct": 4.63
+}

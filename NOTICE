@@ -33,3 +33,10 @@ No model weights are included.
 
 Fork of blaesus/dsgx10 by Andy Shu (MIT). Changes by Patrick Moorhead.
 The upstream LICENSE is unchanged and covers the changes too. The changes are listed in CHANGES.md.
+
+## This recipe & fork (DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark)
+
+Fork of Picom-code/pico-dgx-ds4 (MIT, Patrick Moorhead) / blaesus/dsgx10 (MIT, Andy Shu).
+spark-max engine optimizations, ConnectX-7 hardware ASIC hairpin kit, 4-Spark DSpark
+self-distillation pipeline, cfmlp_wave3.bin, benchmark suite, and recipe scripts by
+Michael De Blok / Bonelli Systems under the same MIT License.
