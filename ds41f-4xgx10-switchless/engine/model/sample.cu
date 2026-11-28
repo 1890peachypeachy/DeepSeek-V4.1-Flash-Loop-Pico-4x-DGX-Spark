@@ -116,7 +116,7 @@ __device__ int32_t g_rep_end = -1;
 
 template <int RB>
 __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const float* logits, int vocab0,
-                                                     const StepIn* in, const uint32_t* ctl, SampleOut* outs,
+                                                     const StepIn* in, const uint64_t* ctl, SampleOut* outs,
                                                      int32_t* fb, uint32_t* counter, SpecState* ss, float relax,
                                                      float lpmin, float relax_maxt, float relax_tgap, int norep) {
   __shared__ float sv[32];
@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   __shared__ __align__(16) RowCand all[PER][kRanks];
   __shared__ float uv[kRanks * kCand];
   __shared__ int ui[kRanks * kCand];
-  __shared__ uint32_t s_ctl;
+  __shared__ uint64_t s_ctl;
 
   wait_prev();
   const int t = threadIdx.x;
@@ -138,8 +138,8 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   const uint64_t s = comm::next_seq(ch);
   uint8_t* sb = comm::send_buf(ch, s);
   if (blockIdx.x == 0 && t == 0) {
-    const uint32_t c = ch.rank == 0 ? *reinterpret_cast<const volatile uint32_t*>(ctl) : 0u;
-    *reinterpret_cast<uint4*>(sb) = make_uint4(c, 0, 0, 0);
+    const uint64_t c = ch.rank == 0 ? *reinterpret_cast<const volatile uint64_t*>(ctl) : 0ull;
+    *reinterpret_cast<uint4*>(sb) = make_uint4((uint32_t)c, (uint32_t)(c >> 32), 0, 0);
   }
 #define ROW_PARAMS                                                                                          \
   const StepSamp sp = in->samp[min(max(b < R ? in->sess[b] : 0, 0), kMaxSess - 1)]; /* row b's session's */ \
@@ -279,7 +279,10 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
             comm::ld_cv16(comm::src(ch, s, r) + kHdr + (size_t)b * sizeof(RowCand) + 16 * c);
       }
   }
-  if (t == 0) s_ctl = comm::ld_cv16(comm::src(ch, s, 0)).x;
+  if (t == 0) {
+    const uint4 hv = comm::ld_cv16(comm::src(ch, s, 0));
+    s_ctl = (uint64_t)hv.x | ((uint64_t)hv.y << 32);
+  }
   comm::finish_grid(ch, s);  // starts with a barrier: the copies above are done
 
   SampleOut& o = outs[in->step % kOutSlots];
@@ -506,7 +509,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
 
 }  // namespace
 
-void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint32_t* ctl,
+void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint64_t* ctl,
             SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss, int max_rows) {
   // c1fast: DSGB10_RELAX=G (logit gap) and/or DSGB10_RELAX_P=P (the draft's probability floor); either on turns the
   // relaxed accept on, both must hold when both are set

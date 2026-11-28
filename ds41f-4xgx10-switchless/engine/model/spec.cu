@@ -1253,7 +1253,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
       cudaGraph_t body = pp.conditional.phGraph_out[S - 1];
       CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, body, nullptr, nullptr, 0, mode));
       // wide64: DSGB10_DRAFT1=T: T or more entries draft in one pass (Draft::draft_batch_wide), not passes of 3
-      const int per = draft1_min() > 0 && S >= draft1_min() ? S : dspark::batch_ents();
+      const int per = draft1_min() > 0 && S >= draft1_min() ? std::min(S, dspark::kWideEnts) : dspark::batch_ents();
       for (int c0 = 0; c0 < S; c0 += per) {
         dspark::Draft::BatchPass bp{};
         bp.ent = sp.bent + c0;

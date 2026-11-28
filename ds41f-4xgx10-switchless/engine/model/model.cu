@@ -316,7 +316,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   in_ctr = dalloc<uint32_t>(1);
   fb = dalloc<int32_t>(kMaxRows);
   out_h = halloc<ops::SampleOut>(ops::kOutSlots);
-  ctl_h = halloc<uint32_t>(1);
+  ctl_h = halloc<uint64_t>(1);
   samp_ctr = dalloc<uint32_t>(1);
   for (auto& e : ev_beg) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_end) CUDA_CHECK(cudaEventCreate(&e));
@@ -1198,10 +1198,16 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
       std::copy(in.slot, in.slot + kMaxRows, late.slot);  // units
     } else {
       if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
-      engram_rows(R, b.tokens, b.pos, in.slot, seq);
+      const int Rg = (R > kDecodeRows && !(b.flags & (kFlagInject | kFlagInjectSub | kFlagLogits | kFlagDump)))
+                         ? ops::spec_body_rows(R)
+                         : R;
+      engram_rows(R, b.tokens, b.pos, in.slot, seq, Rg);
     }
   }
-  return run_step(n, R, scan_ctx(pos_last), b.flags, b.sink, b.pos[0]);
+  const int Rg = (R > kDecodeRows && !(b.flags & (kFlagInject | kFlagInjectSub | kFlagLogits | kFlagDump)))
+                     ? ops::spec_body_rows(R)
+                     : R;
+  return run_step(n, Rg, scan_ctx(pos_last), b.flags, b.sink, b.pos[0]);
 }
 
 uint64_t Model::Impl::run_step(uint64_t n, int R, int ctx, uint32_t flags, Sink* sink, int pos0) {
@@ -1237,7 +1243,8 @@ void Model::Impl::engram_late_batch(const int32_t* tokens) {
   if (!store) return;
   if (!late.on || !late.batch || late.any) die("model: engram_late_batch with no batch step waiting for its tokens");
   if (n_steps >= 2) wait_done(n_steps - 2);  // the step before it has read the Engram buffers
-  engram_rows(late.R, tokens, late.pos, late.slot, late.seq);
+  engram_rows(late.R, tokens, late.pos, late.slot, late.seq,
+              late.R > kDecodeRows ? ops::spec_body_rows(late.R) : late.R);
   late.on = false;
 }
 
@@ -1529,9 +1536,19 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
   if (cert_cap) cert_head(R);  // stack4: a certified body of the one-session spec graph
   else if (R > kDecodeRows && headg) {
     static const bool headpre = getenv("DSGB10_HEADG") && atoi(getenv("DSGB10_HEADG")) >= 2;
-    // hfin [rows][kDim] is otherwise only the dumps' final_hidden
-    dsk::gemv_bf16_norm_rows(yraw, norm_w, kNormEps, R, head, head_coded, kVocabPart, kDim, logits, chead, st,
-                             headpre && !dumps ? hfin : nullptr);
+    // gemv_bf16_norm_rows supports up to 64 rows per call (G=2..4); chunk 65..128 in two calls
+    for (int r0 = 0; r0 < R; r0 += 64) {
+      const int m = std::min(64, R - r0);
+      const bf16* hin = yraw + (size_t)r0 * kDim;
+      float* lo = logits + (size_t)r0 * kVocabPart;
+      bf16* hp = headpre && !dumps ? hfin + (size_t)r0 * kDim : nullptr;
+      if (m > kDecodeRows)
+        dsk::gemv_bf16_norm_rows(hin, norm_w, kNormEps, m, head, head_coded, kVocabPart, kDim, lo, chead, st, hp);
+      else if (head_coded)
+        dsk::gemv_bf16x_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
+      else
+        dsk::gemv_bf16_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
+    }
   } else
   for (int r0 = 0, hg = R > dsk::kLowRows && R <= kDecodeRows && (r16_exact() & 32) ? dsk::kLowRows : kDecodeRows; r0 < R; r0 += hg) {  // wide64: the head GEMVs in groups of kDecodeRows rows (exact: of 8)
     const int m = std::min(hg, R - r0);
@@ -1580,7 +1597,7 @@ void Model::engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, c
   d_->engram_late_rows(R, tokens, pos, slot);
 }
 const SampleOut& Model::wait(uint64_t n) { return d_->wait(n); }
-void Model::set_ctl(uint32_t v) { __atomic_store_n(d_->ctl_h, v, __ATOMIC_RELEASE); }
+void Model::set_ctl(uint64_t v) { __atomic_store_n(d_->ctl_h, v, __ATOMIC_RELEASE); }
 void Model::step(const Ctl& c, int32_t* sampled, Sink* sink) {
   Sampling sp;
   sp.temperature = c.temperature;

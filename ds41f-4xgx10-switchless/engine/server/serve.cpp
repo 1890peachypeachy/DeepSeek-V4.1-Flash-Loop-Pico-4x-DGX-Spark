@@ -424,6 +424,21 @@ bool end_early() {
   return v;
 }
 
+// Wave 4A: DSGB10_BATCH_PREFILL=MAX_TOK[,MIN_N] (e.g. 512,9 or 512,6):
+// Batch >= MIN_N simultaneous short cold prompts (<= MAX_TOK) through kCmdBatchTf in parallel wide steps.
+std::pair<int, int> batch_prefill_cfg() {
+  static const std::pair<int, int> v = [] {
+    int mx = 0, mn = 9;
+    if (const char* e = getenv("DSGB10_BATCH_PREFILL")) {
+      std::sscanf(e, "%d,%d", &mx, &mn);
+      if (mn < 2) mn = 2;
+      if (mx > 0) std::printf("serve: DSGB10_BATCH_PREFILL=%d,%d (batch >=%d short prompts <=%d tok via kCmdBatchTf)\n", mx, mn, mn, mx);
+    }
+    return std::make_pair(mx, mn);
+  }();
+  return v;
+}
+
 // The server's index of a planned stop's kept sessions (keep(); keepfile.h: 0600 in a 0700 directory,
 // whole or not at all): a header, then each session: id, handle, restart ranges, LRU clock and time,
 // history, encoder-only snapshots.
@@ -521,9 +536,30 @@ class Server {
 
   // Requests let go after their session's last one ended first, then those that waited for a slot (when
   // one is there), then the front-end's frames, then a run of the requests decoding (run).
+  void drain_io() {
+    Event ev;
+    while (io_.pop(ev, 0)) {
+      if (ev.release) {
+        if (flying_.count(ev.session)) later_.insert(ev.session);
+        else release(ev.session);
+      } else if (!ev.rq.conn->dead) {
+        ready_.push_back(std::move(ev.rq));
+      }
+    }
+  }
+
   void loop() {
+    const auto bp = batch_prefill_cfg();
     while (!g_stop) {
       sweep();
+      if (bp.first > 0) drain_io();
+      if (bp.first > 0) {
+        while (!wait_.empty() && pick_slot({}, need_clamped(wait_.front())) >= 0) {
+          ready_.push_back(std::move(wait_.front()));
+          wait_.pop_front();
+        }
+        if ((int)ready_.size() >= bp.second && try_batch_start(bp.first, bp.second)) continue;
+      }
       Event e;
       if (!ready_.empty()) {
         Request rq = std::move(ready_.front());
@@ -538,7 +574,16 @@ class Server {
           if (flying_.count(e.session)) later_.insert(e.session);
           else release(e.session);
         } else if (!e.rq.conn->dead) {  // a gone front-end's requests need no answer
-          admit(std::move(e.rq));
+          if (bp.first > 0) {
+            ready_.push_back(std::move(e.rq));
+            drain_io();
+            if ((int)ready_.size() >= bp.second && try_batch_start(bp.first, bp.second)) continue;
+            Request rq = std::move(ready_.front());
+            ready_.pop_front();
+            admit(std::move(rq));
+          } else {
+            admit(std::move(e.rq));
+          }
         }
       } else if (!rot_.empty()) {
         run();
@@ -935,6 +980,202 @@ class Server {
     if ((it == sess_.end() || it->second.slot < 0 || !fits(it->second.slot, need)) && pick_slot({}, need) < 0)
       return wait_.push_back(std::move(rq));
     start(std::move(rq));
+  }
+
+  // Wave 4A: batch >= min_n simultaneous short cold prompts (<= max_tok) through kCmdBatchTf in parallel wide steps.
+  bool try_batch_start(int max_tok, int min_n) {
+    if (reuse_exact() >= 2) return false;
+    const int cap_n = std::min<int>((int)slot_.size(), model::ops::kMaxSess);
+    struct Cand {
+      Request rq;
+      int slot = -1;
+      int need = 0;
+    };
+    std::vector<Cand> cands;
+    std::deque<Request> skipped;
+    std::set<uint64_t> seen_sid;
+    std::vector<char> used_slot(slot_.size(), 0);
+    auto pick_free = [&](int need) -> int {
+      const int ns = (int)slot_.size();
+      const int big = m_.slot_ctx(0);
+      for (int pass = 0; pass < 2; ++pass)
+        for (int s = 0; s < ns; ++s)
+          if (!used_slot[s] && !slot_[s] && fits(s, need) && (pass == 1 || m_.slot_ctx(s) < big)) return s;
+      int best = -1;
+      uint64_t oldest = UINT64_MAX;
+      for (int s = 0; s < ns; ++s) {
+        if (used_slot[s] || !fits(s, need) || flying_.count(slot_[s])) continue;
+        const auto it = sess_.find(slot_[s]);
+        const uint64_t u = it == sess_.end() ? 0 : it->second.used;
+        if (u < oldest) best = s, oldest = u;
+      }
+      return best;
+    };
+
+    while (!ready_.empty() && (int)cands.size() < cap_n) {
+      Request rq = std::move(ready_.front());
+      ready_.pop_front();
+      const fe::SubmitHeader& h = rq.h;
+      const int n = (int)rq.prompt.size();
+      bool ok = n >= 1 && n <= max_tok && n < o_.max_ctx && n < o_.snap_every && h.session_id != 0 &&
+                h.max_new_tokens >= 1 && rq.stop.size() <= (size_t)kMaxStop && rq.spans.empty() &&
+                !Io::cancelled(rq) && (h.temperature >= 0.f) && (h.top_p > 0.f && h.top_p <= 1.f) &&
+                !flying_.count(h.session_id) && !seen_sid.count(h.session_id) && !find(h.session_id);
+      if (ok && h.base_session_id != 0) {
+        if (Session* src = find(h.base_session_id)) {
+          const int p = std::min(lcp(src->hist, rq.prompt), n - 1);
+          if (choose(*src, src->slot >= 0, p, n).how != kCold) ok = false;
+        }
+      }
+      if (ok) {
+        for (const int32_t t : rq.prompt)
+          if (t < 0 || t >= model::kVocab) { ok = false; break; }
+      }
+      if (!ok) {
+        skipped.push_back(std::move(rq));
+        continue;
+      }
+      const int need = need_clamped(rq);
+      const int s = pick_free(need);
+      if (s < 0) {
+        skipped.push_back(std::move(rq));
+        continue;
+      }
+      used_slot[s] = 1;
+      seen_sid.insert(h.session_id);
+      cands.push_back(Cand{std::move(rq), s, need});
+    }
+    if ((int)cands.size() < min_n) {
+      for (auto it = cands.rbegin(); it != cands.rend(); ++it) ready_.push_front(std::move(it->rq));
+      for (auto it = skipped.rbegin(); it != skipped.rend(); ++it) ready_.push_front(std::move(*it));
+      return false;
+    }
+    for (auto it = skipped.rbegin(); it != skipped.rend(); ++it) ready_.push_front(std::move(*it));
+
+    const int N = (int)cands.size();
+    const double t_batch0 = now_s();
+    forget_evicted();
+    std::vector<Flight> fl(N);
+    std::vector<Session*> S(N, nullptr);
+    std::vector<BatchEntry> e(N);
+    std::vector<std::vector<int32_t>> toks(N);
+    int total_tok = 0;
+    static const int force_ntop = getenv("DSGB10_FORCE_NTOP") ? atoi(getenv("DSGB10_FORCE_NTOP")) : 0;
+    static const bool copy_on = CopyKnobs::get().on && m_.spec_copy();
+
+    for (int k = 0; k < N; ++k) {
+      Flight& f = fl[k];
+      f.rq = std::move(cands[k].rq);
+      const fe::SubmitHeader& h = f.rq.h;
+      f.t_start = now_s();
+      f.sp.temperature = h.temperature;
+      f.sp.top_p = h.top_p;
+      f.sp.top_k = model::gsample_top_k((int32_t)std::min<uint32_t>(h.top_k, (1u << 30) - 1), h.temperature, h.top_p,
+                                        (h.flags & fe::kFlagSeed) != 0);
+      f.sp.n_top = (h.flags & fe::kFlagLogprobs) ? (int32_t)std::min<uint32_t>(h.n_top_logprobs, model::ops::kTopLogprobs) : 0;
+      if ((h.flags & fe::kFlagLogprobs) && f.sp.n_top < 1) f.sp.n_top = 1;
+      if (force_ntop > 0) f.sp.n_top = std::min(force_ntop, (int)model::ops::kTopLogprobs);
+      f.sp.seed = (h.flags & fe::kFlagSeed) ? h.seed : rng_();
+      flying_.insert(h.session_id);
+
+      const int s = cands[k].slot;
+      const int n = (int)f.rq.prompt.size();
+      std::vector<StateOp> v;
+      if (slot_[s] && slot_[s] != h.session_id) {
+        if (Session* y = find(slot_[s])) {
+          persist_ops(*y, v);
+          y->slot = -1;
+        }
+        slot_[s] = 0;
+      }
+      Session ns;
+      ns.h = next_h_++;
+      Session* sp = &sess_.emplace(h.session_id, std::move(ns)).first->second;
+      sp->lo = sp->clo = sp->w = sp->dec_lo = sp->pf = 0;
+      slot_[s] = h.session_id;
+      sp->slot = s;
+      sp->used = ++clock_;
+      sp->t_used = unix_now();
+      S[k] = sp;
+
+      Cmd c{};
+      c.op = kCmdTokens;
+      c.slot = s;
+      c.pos0 = 0;
+      c.n = n;
+      c.n_pred = copy_on ? (int)f.rq.pred.size() : 0;
+      if (v.size() > (size_t)kMaxOps) die("serve: %zu state ops in batch_start", v.size());
+      c.n_ops = (int)v.size();
+      std::copy(v.begin(), v.end(), c.ops);
+      issue(c);
+      bcast_payload(ring_, f.rq.prompt.data(), (size_t)n * 4, 0);
+      m_.set_tokens(0, n, f.rq.prompt.data());
+      if (copy_on) {
+        if (c.n_pred > 0) bcast_payload(ring_, f.rq.pred.data(), f.rq.pred.size() * 4, 0);
+        set_prediction(s, f.rq.pred.data(), c.n_pred);
+      }
+
+      e[k].slot = s;
+      e[k].handle = sp->h;
+      e[k].pos0 = 0;
+      e[k].max_new = n;
+      e[k].limit = m_.slot_ctx(s);
+      e[k].sp = f.sp;
+      toks[k] = f.rq.prompt;
+      total_tok += n;
+    }
+
+    const int G = std::max(1, std::min<int>(model::kMaxSessRows, model::kMaxRows / N));
+    Cmd bc{};
+    bc.op = kCmdBatchTf;
+    bc.rows = G;
+    bc.n = N;
+    bc.slot = e[0].slot;
+    issue(bc);
+    bcast_tf(ring_, bc, e, toks, 0);
+
+    std::vector<int> seen(N, 0);
+    std::vector<int32_t> tok0(N, 0);
+    std::vector<char> sent(N, 0);
+    batch_tf_loop(m_, bc, e, toks, wd_, [&](int k, const model::SampleOut& o, int row) {
+      if (++seen[k] == e[k].max_new) {
+        Flight& f = fl[k];
+        f.t_first = now_s();
+        if (!Io::cancelled(f.rq)) {
+          tok0[k] = o.row[row].token;
+          tokens(f.rq, o, row);
+          f.out.push_back(tok0[k]);
+          sent[k] = 1;
+        }
+      }
+    });
+
+    const double dt_ms = 1e3 * (now_s() - t_batch0);
+    std::printf("serve: batch_prefill %d requests (%d tokens, G=%d) in %.1f ms (%.0f tok/s)\n",
+                N, total_tok, G, dt_ms, total_tok / std::max(1e-6, dt_ms * 1e-3));
+
+    for (int k = 0; k < N; ++k) {
+      Flight& f = fl[k];
+      const int n = (int)f.rq.prompt.size();
+      S[k]->hist.assign(f.rq.prompt.begin(), f.rq.prompt.end());
+      S[k]->w = std::max(S[k]->w, n);
+      S[k]->dec_lo = 0;
+      if (!sent[k] || Io::cancelled(f.rq)) {
+        ended(f, fe::kCancelled);
+        continue;
+      }
+      if (stop_id(f, tok0[k])) {
+        ended(f, fe::kStop);
+        continue;
+      }
+      if ((int)f.out.size() >= (int)f.rq.h.max_new_tokens) {
+        ended(f, fe::kLength);
+        continue;
+      }
+      f.t_paused = now_s();
+      rot_.push_back(std::move(f));
+    }
+    return true;
   }
 
   // A request checked, then its flight's first run.
@@ -1480,7 +1721,7 @@ class Server {
     const double t_dec = now_s();
     issue(c);
     bcast_payload(ring_, e.data(), e.size() * sizeof(BatchEntry), 0);
-    uint32_t ctl = 0;
+    uint64_t ctl = 0;
     std::vector<std::vector<int32_t>> samples(n);
     std::vector<char> cancel(n, 0);
     // DSGB10_END_EARLY: the requests of this run whose DONE went out already (ended or cancelled). Their sessions stay
@@ -1499,7 +1740,7 @@ class Server {
       if (cancel[k]) return;
       if (Io::cancelled(f.rq)) {  // its slot's bit: it ends after the step that reads it
         cancel[k] = 1;
-        m_.set_ctl(ctl |= 1u << e[k].slot);
+        m_.set_ctl(ctl |= 1ull << e[k].slot);
         if (early && f.t_done <= 0) end_now(f, fe::kCancelled);  // its tokens stop here; the run's end says cancelled too
         return;
       }
