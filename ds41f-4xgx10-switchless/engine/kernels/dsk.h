@@ -180,6 +180,13 @@ void gemv_fp8w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
 // 4, K a multiple of 128 * wk. Each output is gemv_fp8w_f32's with the same wk on the same weight values.
 void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
                    GemvCfg cfg, cudaStream_t st);
+// Wave 4C (DSGB10_DEC_FP4): MSE-optimal FP8-L1 -> MXFP4-L3 quantizer + MXFP8xMXFP4 decode GEMVs (M <= kLowRows).
+void quant_fp8_to_mxf4_l3(const uint8_t* W8, const uint8_t* S8, uint8_t* W4, uint8_t* S4, int N, int K,
+                          cudaStream_t st);
+void gemv_mxf4(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
+               __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st);
+void gemv_mxf4_woa(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
+                   int group_rows, uint8_t* oq, uint8_t* os, GemvCfg cfg, cudaStream_t st);
 
 // ---- norm_router.cu
 // y = bf16(w * (x * rsqrt(mean(x^2) + eps))), fp32 math, rows of D (multiple of 256, <= 8192);
@@ -235,6 +242,10 @@ struct MoeWeights {
   const uint8_t *w1, *s1, *w3, *s3, *w2, *s2;
   const uint8_t *sh_w1, *sh_s1, *sh_w3, *sh_s3, *sh_w2, *sh_s2;
   ScaleCode c1{}, c3{}, c2{};
+  // Wave 4C (DSGB10_DEC_FP4 bit 1): optional decode-only L3 MXFP4 copies of the shared expert (M <= kLowRows)
+  const uint8_t *sh_w1_4 = nullptr, *sh_s1_4 = nullptr, *sh_w3_4 = nullptr, *sh_s3_4 = nullptr;
+  const uint8_t *sh_w2_4 = nullptr, *sh_s2_4 = nullptr;
+  ScaleCode sh_c1{}, sh_c3{}, sh_c2{};
 };
 
 struct MoeCfg {

@@ -51,6 +51,9 @@ constexpr size_t kEngramSegMax = (size_t)kMaxRows * kEngramCols * kEngramRow;  /
 
 struct LayerW {
   const uint8_t *wqa, *sqa, *wkv, *skv, *wqb, *sqb, *woa, *soa, *wob, *sob;
+  // Wave 4C (DSGB10_DEC_FP4): optional decode-only L3 MXFP4 copies (M <= kLowRows)
+  const uint8_t *wqb_4 = nullptr, *sqb_4 = nullptr, *woa_4 = nullptr, *soa_4 = nullptr;
+  const uint8_t *wob_4 = nullptr, *sob_4 = nullptr;
   const bf16 *q_norm, *kv_norm, *attn_norm, *ffn_norm;
   const float* sink;
   // compressor (kv sources): this rank's 128 rows of wkv / wgate, the norm, the index key projection
@@ -149,7 +152,8 @@ struct Model::Impl {
   bf16 *x, *mid, *y, *yraw, *sub, *part, *qa, *kvx, *q, *iqpre, *o, *hfin;
   float *pm[2], *a_pre, *a_post, *a_comb, *f_post, *f_comb, *hc_chunks, *amix;
   float *ckvf, *cscf, *wproj, *gl, *rwts, *ymoe, *logits, *lgath, *po, *pml;
-  uint8_t *yq, *ys, *oq, *os, *pack;
+  uint8_t *yq, *ys, *oq, *os, *o8q = nullptr, *o8s = nullptr, *pack;
+  int dec_fp4 = 0;  // DSGB10_DEC_FP4 bitmask: 1=sh, 2=wob, 4=woa, 8=wqb
   uint32_t* dense_scratch;  // index_dense's counters and histograms (zero between launches)
   uint16_t *keys, *bkeys, *topkey[kIdxSlots], *poolkey;
   int *topk[kIdxSlots], *pool, *ridx;

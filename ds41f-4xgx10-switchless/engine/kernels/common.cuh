@@ -92,6 +92,22 @@ __device__ __forceinline__ uint32_t e2m1x4_expand(uint32_t v16) {
 // ue8m0 byte -> 2^(e-127) as fp32 (e >= 1).
 __device__ __forceinline__ float ue8m0_to_f32(uint32_t e) { return __uint_as_float(e << 23); }
 
+__device__ __forceinline__ float e4m3_to_f32(uint32_t b8) {
+  uint32_t h2;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"((uint16_t)(b8 & 0xFFu)));
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((uint16_t)(h2 & 0xFFFFu)));
+  return f;
+}
+
+__device__ __forceinline__ float e2m1_nibble_to_f32(uint32_t nib) {
+  uint32_t h2;
+  asm("{ .reg .b8 b, z; mov.b16 {b, z}, %1; cvt.rn.f16x2.e2m1x2 %0, b; }" : "=r"(h2) : "h"((uint16_t)(nib & 0xFu)));
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((uint16_t)(h2 & 0xFFFFu)));
+  return f;
+}
+
 // The reference's per-32 activation scale: 2^ceil(log2(amax / 448)) with amax clamped at 1e-4,
 // computed from fp32 bits like the tilelang kernel. Returns the ue8m0 byte.
 __device__ __forceinline__ uint32_t act_scale_byte(float amax) {

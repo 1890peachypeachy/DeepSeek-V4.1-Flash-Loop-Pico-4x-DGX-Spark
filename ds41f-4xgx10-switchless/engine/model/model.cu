@@ -289,6 +289,14 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   ys = dalloc<uint8_t>((size_t)R * kDim / 32);
   oq = dalloc<uint8_t>((size_t)R * kOPart);
   os = dalloc<uint8_t>((size_t)R * kOPart / 32);
+  if (const char* e = getenv("DSGB10_DEC_FP4")) dec_fp4 = atoi(e);
+  if (rank == 0 && dec_fp4)
+    std::printf("model: rank 0: DSGB10_DEC_FP4=%d (sh=%d wob=%d woa=%d wqb=%d)\n", dec_fp4, (dec_fp4 & 1) != 0,
+                (dec_fp4 & 2) != 0, (dec_fp4 & 4) != 0, (dec_fp4 & 8) != 0);
+  if (dec_fp4 & 4) {
+    o8q = dalloc<uint8_t>((size_t)dsk::kLowRows * kQ);
+    o8s = dalloc<uint8_t>((size_t)dsk::kLowRows * (kQ / 32));
+  }
   pack = dalloc<uint8_t>(ops::attn_pack_bytes(R, 2));
   // the index scans' key buffers: one group of kDecodeRows rows (wide64 steps run the indexer in groups)
   keys = dalloc<uint16_t>((size_t)kDecodeRows * kstride);
@@ -490,6 +498,33 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       f8("ffn.shared_experts.w1", kInterPart, kDim, &m.sh_w1, &m.sh_s1);
       f8("ffn.shared_experts.w3", kInterPart, kDim, &m.sh_w3, &m.sh_s3);
       f8("ffn.shared_experts.w2", kDim, kInterPart, &m.sh_w2, &m.sh_s2);
+      auto mk_fp4 = [&](const uint8_t* W8, const uint8_t* S8, int N, int K, const uint8_t** W4, const uint8_t** S4) {
+        uint8_t* qw = dalloc<uint8_t>((size_t)N * K / 2);
+        uint8_t* qs = dalloc<uint8_t>((size_t)N * K / 32);
+        dsk::quant_fp8_to_mxf4_l3(W8, S8, qw, qs, N, K, st);
+        *W4 = qw;
+        *S4 = qs;
+      };
+      const int fp4_skip = getenv("DSGB10_DEC_FP4_SKIP") ? atoi(getenv("DSGB10_DEC_FP4_SKIP")) : 0;
+      const bool fp4_layer = (L >= fp4_skip) && (fp4_skip < 2 || L < kLayers - 1);
+      if (fp4_layer && (dec_fp4 & 1)) {
+        mk_fp4(m.sh_w1, m.sh_s1, kInterPart, kDim, &m.sh_w1_4, &m.sh_s1_4);
+        mk_fp4(m.sh_w3, m.sh_s3, kInterPart, kDim, &m.sh_w3_4, &m.sh_s3_4);
+        mk_fp4(m.sh_w2, m.sh_s2, kDim, kInterPart, &m.sh_w2_4, &m.sh_s2_4);
+        const size_t sn13 = dsk::scale_code_words(1, kInterPart, kDim / 32);
+        const size_t sn2 = dsk::scale_code_words(1, kDim, kInterPart / 32);
+        uint32_t* scode = dalloc<uint32_t>(2 * sn13 + sn2);
+        int sb1, sb3, sb2;
+        dsk::scale_code(m.sh_s1_4, 1, kInterPart, kDim / 32, scode, &sb1, st);
+        dsk::scale_code(m.sh_s3_4, 1, kInterPart, kDim / 32, scode + sn13, &sb3, st);
+        dsk::scale_code(m.sh_s2_4, 1, kDim, kInterPart / 32, scode + 2 * sn13, &sb2, st);
+        m.sh_c1 = {scode, (uint32_t)sb1 * 0x01010101u};
+        m.sh_c3 = {scode + sn13, (uint32_t)sb3 * 0x01010101u};
+        m.sh_c2 = {scode + 2 * sn13, (uint32_t)sb2 * 0x01010101u};
+      }
+      if (fp4_layer && (dec_fp4 & 2)) mk_fp4(w.wob, w.sob, kDim, kOPart, &w.wob_4, &w.sob_4);
+      if (fp4_layer && (dec_fp4 & 4)) mk_fp4(w.woa, w.soa, kOPart, kWoaK, &w.woa_4, &w.soa_4);
+      if (fp4_layer && (dec_fp4 & 8)) mk_fp4(w.wqb, w.sqb, kQ, kQLora, &w.wqb_4, &w.sqb_4);
     }
     // mHC: version 1 splits hc_fn by rows (6 of 24), version 2 by columns (rank r: [5120r, +5120));
     // either way every rank gets the whole projection.
@@ -811,6 +846,10 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy
     dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
+  } else if (R <= dsk::kLowRows && w.wqb_4) {
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st);
+    dsk::gemv_mxf4(oq, os, R, w.wqb_4, w.sqb_4, kQ, kQLora, q, dsk::GemvCfg{1, 2, 5}, st);
+    if (idx_src(L)) dsk::gemv_fp8(oq, os, R, w.ix_wqb, w.ix_sqb, kIdxQ, kQLora, iqpre, c8k, st);
   } else {
     dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
   }
@@ -851,8 +890,16 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
     dsk::gemm_fp8_p(oq, os, R, &bseg, 1, kOPart, st);
   } else {
-    dsk::gemv_woa(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, false, st, oq, os);
-    dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, c8, st);
+    if (R <= dsk::kLowRows && w.woa_4) {
+      dsk::act_quant(o, R, kQ, o8q, o8s, st);
+      dsk::gemv_mxf4_woa(o8q, o8s, R, w.woa_4, w.soa_4, kOPart, kWoaK, kOGroupRows, oq, os, dsk::GemvCfg{1, 2, 8}, st);
+    } else {
+      dsk::gemv_woa(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, false, st, oq, os);
+    }
+    if (R <= dsk::kLowRows && w.wob_4)
+      dsk::gemv_mxf4(oq, os, R, w.wob_4, w.sob_4, kDim, kOPart, part, dsk::GemvCfg{1, 1, 8}, st);
+    else
+      dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, c8, st);
   }
   l2pf(4, L, R);
   join(sa);
@@ -883,17 +930,29 @@ void Model::Impl::l2pf(int win, int L, int R) {
   const LayerW& w = lw[L];
   auto s8 = [](int N, int K) { return (size_t)((N + 31) / 32) * (K / 32); };  // an f8 tensor's scales
   const size_t ix = idx_src(L) ? (size_t)kIdxQ * kQLora : 0;
+  const bool fp4_lo = R <= dsk::kLowRows && dec_fp4 != 0;
+  const bool qb4 = fp4_lo && w.wqb_4, oa4 = fp4_lo && w.woa_4, ob4 = fp4_lo && w.wob_4, sh4 = fp4_lo && w.moe.sh_w1_4;
   const dsk::L2pfTarget t[dsk::kL2pfTargets] = {
       {{w.wqa, w.sqa, w.wkv, w.skv},
        {(size_t)kQaPart * kDim, s8(kQaPart, kDim), (size_t)kKvPart * kDim, s8(kKvPart, kDim)}},
-      {{w.wqb, w.sqb, w.ix_wqb, w.ix_sqb}, {(size_t)kQ * kQLora, s8(kQ, kQLora), ix, ix ? s8(kIdxQ, kQLora) : 0}},
-      {{w.woa, w.soa}, {(size_t)kOPart * kWoaK, s8(kOPart, kWoaK)}},
-      {{w.wob, w.sob}, {(size_t)kDim * kOPart, s8(kDim, kOPart)}},
+      {{qb4 ? w.wqb_4 : w.wqb, qb4 ? w.sqb_4 : w.sqb, w.ix_wqb, w.ix_sqb},
+       {qb4 ? (size_t)kQ * kQLora / 2 : (size_t)kQ * kQLora, qb4 ? (size_t)kQ * kQLora / 32 : s8(kQ, kQLora), ix,
+        ix ? s8(kIdxQ, kQLora) : 0}},
+      {{oa4 ? w.woa_4 : w.woa, oa4 ? w.soa_4 : w.soa},
+       {oa4 ? (size_t)kOPart * kWoaK / 2 : (size_t)kOPart * kWoaK, oa4 ? (size_t)kOPart * kWoaK / 32 : s8(kOPart, kWoaK)}},
+      {{ob4 ? w.wob_4 : w.wob, ob4 ? w.sob_4 : w.sob},
+       {ob4 ? (size_t)kDim * kOPart / 2 : (size_t)kDim * kOPart, ob4 ? (size_t)kDim * kOPart / 32 : s8(kDim, kOPart)}},
       {{w.gate}, {(size_t)kExperts * kDim * 2}},
-      // the shared expert (FP8, this rank's 576 intermediate columns); only a DSGB10_L2PF plan uses them
-      {{w.moe.sh_w1, w.moe.sh_s1, w.moe.sh_w3, w.moe.sh_s3},
-       {(size_t)kInterPart * kDim, s8(kInterPart, kDim), (size_t)kInterPart * kDim, s8(kInterPart, kDim)}},
-      {{w.moe.sh_w2, w.moe.sh_s2}, {(size_t)kDim * kInterPart, s8(kDim, kInterPart)}}};
+      // the shared expert (FP8 or MXFP4 when DSGB10_DEC_FP4 bit 1 is set)
+      {{sh4 ? w.moe.sh_w1_4 : w.moe.sh_w1, sh4 ? w.moe.sh_s1_4 : w.moe.sh_s1,
+        sh4 ? w.moe.sh_w3_4 : w.moe.sh_w3, sh4 ? w.moe.sh_s3_4 : w.moe.sh_s3},
+       {sh4 ? (size_t)kInterPart * kDim / 2 : (size_t)kInterPart * kDim,
+        sh4 ? (size_t)kInterPart * kDim / 32 : s8(kInterPart, kDim),
+        sh4 ? (size_t)kInterPart * kDim / 2 : (size_t)kInterPart * kDim,
+        sh4 ? (size_t)kInterPart * kDim / 32 : s8(kInterPart, kDim)}},
+      {{sh4 ? w.moe.sh_w2_4 : w.moe.sh_w2, sh4 ? w.moe.sh_s2_4 : w.moe.sh_s2},
+       {sh4 ? (size_t)kDim * kInterPart / 2 : (size_t)kDim * kInterPart,
+        sh4 ? (size_t)kDim * kInterPart / 32 : s8(kDim, kInterPart)}}};
   fork(sc);
   const bool coll = win != 3;  // the attention's window has no collective to stop it
   dsk::l2pf_window(t, L, win, R, coll ? ch.ready : nullptr, coll ? ch.seq : nullptr, l2s, sc);
