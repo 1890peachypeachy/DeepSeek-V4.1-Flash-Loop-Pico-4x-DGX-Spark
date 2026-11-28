@@ -345,7 +345,9 @@ struct MoePCfg {
   int phases = 31;               // 1 bucketing, 2 shared expert, 4 routed up, 8 routed down, 16 combine
   cudaStream_t side = nullptr;   // if set, the shared expert's GEMMs run there, beside the routed experts
   int col0 = 0, cols = 0;        // down and combine: output columns [col0, col0 + cols) (0: all), multiples of 128
+  bool fp4_act = false;          // DSGB10_PF_MOE_FP4: xq/hq in lane-matched MXFP4 (488-TFLOPS mxf4 MMA)
 };
+void quant_mxf4_perm_p(const __nv_bfloat16* x, int M, int K, uint8_t* xq4, uint8_t* xs4, cudaStream_t st);
 void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,
                  const MoeWeights& w, void* ws, float* y, cudaStream_t st, MoePCfg cfg = MoePCfg{});
 // Whether moe_prefill runs the combine inside the down kernel at M rows (outputs kept in L2).
@@ -360,7 +362,7 @@ void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, 
                     __nv_bfloat16* out, size_t ld_out, cudaStream_t st, int blocks = 32,
                     const __nv_bfloat16* sh_sub = nullptr, bool bf16_wire = false);
 void moe_prefill_down_at(void* ws, int M, int E, const MoeWeights& w, void* y_strip, bool bf16_strip, int col0,
-                         int cols, cudaStream_t st);
+                         int cols, cudaStream_t st, bool fp4_act = false);
 void moe_strip_rs(const comm::DevChannel& ch, void* ws, const void* y_strip, bool bf16_strip, bool add_ws_shout,
                   const __nv_bfloat16* sh_sub, int M, int E, int rq, int col0, int cols, __nv_bfloat16* out,
                   size_t ld_out, bool bf16_wire, cudaStream_t st, int blocks = 32);

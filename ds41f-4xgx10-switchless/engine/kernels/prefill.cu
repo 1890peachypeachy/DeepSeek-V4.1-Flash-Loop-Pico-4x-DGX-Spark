@@ -1017,6 +1017,195 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
   }
 }
 
+// Quantize BF16 [M][K] into lane-matched MXFP4 [M][K/2] + ue8m0 [M][K/32] (for DSGB10_PF_MOE_FP4=1).
+__global__ void __launch_bounds__(128) k_quant_mxf4_perm(const __nv_bfloat16* __restrict__ x, int M, int K,
+                                                         uint8_t* __restrict__ xq4, uint8_t* __restrict__ xs4) {
+  const int r = blockIdx.x;
+  if (r >= M) return;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int nblk = K / 32;
+  const __nv_bfloat16* xr = x + (size_t)r * K;
+  uint8_t* qr = xq4 + (size_t)r * (K / 2);
+  uint8_t* sr = xs4 + (size_t)r * nblk;
+  for (int blk = warp; blk < nblk; blk += 4) {
+    const float v = __bfloat162float(__ldg(xr + blk * 32 + lane));
+    warp_quant_mxf4_perm(v, reinterpret_cast<uint32_t*>(qr + blk * 16), sr + blk);
+  }
+}
+
+// Blackwell native 488-TFLOPS MXFP4 x MXFP4 up+SwiGLU kernel (DSGB10_PF_MOE_FP4=1).
+// Reads lane-matched MXFP4 activations [M][kDimP/2] + scales [M][kKB1P], writes lane-matched MXFP4 hq [P][kInterP/2].
+template <int KU, bool H, bool CS = false>
+__global__ void __launch_bounds__(128) k_moe_up_p_fp4(MoePArgs a) {
+  constexpr int KC = 64 * KU, KCB = KC / 2, NCH = kDimP / KC;
+  static_assert(NCH % 2 == 0, "chunks come in pairs");
+  static_assert(32 % KU == 0, "a chunk's flags in one word");
+  __shared__ __align__(16) uint8_t sA[2][kTileRows * KCB];
+  __shared__ __align__(16) uint8_t sS[2][kTileRows * (KC / 32)];
+  __shared__ __align__(16) __nv_bfloat16 sH[kTileRows][64 + 8];
+  __shared__ int stok[kTileRows];
+  __shared__ float srw[kTileRows];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  pdl_launch_dependents();
+  pdl_wait();
+  const int4 te = a.tiles[blockIdx.y];
+  if ((int)blockIdx.y >= *a.ntiles) return;
+  const int e = te.x, base = te.y, rows = te.z;
+  const int q = blockIdx.x, nq = q * 4 + warp;
+  const int mt = (rows + 15) / 16;
+  __shared__ uint32_t sfl[CS ? 4 : 1][8];
+  const uint32_t cbo = CS ? ((uint32_t)e * kT13P + nq) * kB13P : 0u;
+  uint32_t fword = 0;
+  if (CS && lane < 6) fword = __ldg((lane < 3 ? a.w.c1.code : a.w.c3.code) + cbo + kP1P + lane % 3);
+  const uint64_t pol_w = l2_policy((a.l2 & 1) && te.w <= kTileRows), pol_x = l2_policy(a.l2 & 4 ? 2 : 0);
+  if (tid < kTileRows) {
+    stok[tid] = tid < rows ? a.perm_tok[base + tid] : 0;
+    srw[tid] = tid < rows ? a.perm_w[base + tid] : 0.f;
+  }
+  if (CS && lane < 6) sfl[CS ? warp : 0][lane] = fword;
+  __syncthreads();
+
+  const uint32_t sA0 = smem_addr(&sA[0][0]), sS0 = smem_addr(&sS[0][0]);
+  auto load_a = [&](int buf, int c) {
+#pragma unroll
+    for (int j = 0; j < kTileRows * (KC / 32) / 128; ++j) {
+      const int i = tid + 128 * j, r = i / (KC / 32), blk = i % (KC / 32);
+      cp_async16<H>(sA0 + buf * kTileRows * KCB + r * KCB + 16 * (blk ^ (r & 7)),
+                    a.xq + (size_t)stok[r] * (kDimP / 2) + c * KCB + 16 * blk, r < rows, pol_x);
+    }
+    if (tid < kTileRows)
+      cp_async8<H>(sS0 + buf * kTileRows * (KC / 32) + tid * (KC / 32),
+                   a.xs + (size_t)stok[tid] * kKB1P + c * (KC / 32), tid < rows, pol_x);
+    cp_async_commit();
+  };
+  const uint8_t* w1p = a.w.w1 + (size_t)e * kW13P + ((size_t)nq * kP1P * 32 + lane) * 16;
+  const uint8_t* w3p = a.w.w3 + (size_t)e * kW13P + ((size_t)nq * kP1P * 32 + lane) * 16;
+  const uint8_t* s1p = a.w.s1 + (size_t)e * kS13P + ((size_t)nq * kP1P * 8 + g) * 4;
+  const uint8_t* s3p = a.w.s3 + (size_t)e * kS13P + ((size_t)nq * kP1P * 8 + g) * 4;
+  const uint8_t* wpf = (lane < 16 ? a.w.w1 : a.w.w3) + (size_t)e * kW13P + (size_t)nq * kP1P * 512 + (lane & 15) * 128;
+  const uint8_t* spf = (lane & 1 ? a.w.s3 : a.w.s1) + (size_t)e * kS13P + (size_t)nq * kP1P * 32;
+  uint4 wa[KU][2], wb[KU][2];
+  uint32_t sa[KU][2], sb[KU][2];
+  auto chunk_flags = [&](int p0, int mat) -> uint32_t {
+    return (sfl[CS ? warp : 0][3 * mat + (p0 >> 5)] >> (p0 & 31)) & ((1u << KU) - 1u);
+  };
+  auto load_w = [&](uint4 (&w)[KU][2], uint32_t (&s)[KU][2], int p0) {
+#pragma unroll
+    for (int u = 0; u < KU; ++u) {
+      w[u][0] = ldg128<H>(w1p + (size_t)(p0 + u) * 512, pol_w);
+      w[u][1] = ldg128<H>(w3p + (size_t)(p0 + u) * 512, pol_w);
+      if constexpr (CS) {
+        s[u][0] = ldg32_sel<H>(chunk_flags(p0, 0), 1u << u, s1p + (size_t)(p0 + u) * 32, a.w.c1.code + cbo + p0 + u,
+                               pol_w);
+        s[u][1] = ldg32_sel<H>(chunk_flags(p0, 1), 1u << u, s3p + (size_t)(p0 + u) * 32, a.w.c3.code + cbo + p0 + u,
+                               pol_w);
+      } else {
+        s[u][0] = ldg32<H>(s1p + (size_t)(p0 + u) * 32, pol_w);
+        s[u][1] = ldg32<H>(s3p + (size_t)(p0 + u) * 32, pol_w);
+      }
+    }
+    if (const int pf = p0 + a.upf * KU; a.upf && pf < kP1P) {
+      prefetch_l2(wpf + (size_t)pf * 512);
+      if (lane < 2) prefetch_l2(spf + (size_t)pf * 32);
+    }
+  };
+  float acc[4][4][4];
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+    for (int j = 0; j < 4; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.f;
+  auto compute = [&](const uint4 (&w)[KU][2], const uint32_t (&s)[KU][2], int buf, int p0) {
+    const uint8_t* A = &sA[buf][0];
+    const uint8_t* S = &sS[buf][0];
+    uint32_t sw[KU][2];
+#pragma unroll
+    for (int u = 0; u < KU; ++u)
+#pragma unroll
+      for (int mat = 0; mat < 2; ++mat) {
+        sw[u][mat] = s[u][mat];
+        if constexpr (CS)
+          if (!(chunk_flags(p0, mat) >> u & 1u))
+            sw[u][mat] = ((s[u][mat] >> g) & 0x01010101u) + (mat ? a.w.c3.base4 : a.w.c1.base4);
+      }
+#pragma unroll
+    for (int u = 0; u < KU; ++u) {
+      const int b0 = 2 * u, b1 = 2 * u + 1;
+      uint32_t af[4][4], sfa[4];
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        if (mi >= mt) break;
+        const int r0 = mi * 16 + g, r1 = r0 + 8;
+        const int swz0 = 16 * (b0 ^ (r0 & 7)) + 4 * t;
+        const int swz1 = 16 * (b1 ^ (r0 & 7)) + 4 * t;
+        af[mi][0] = *reinterpret_cast<const uint32_t*>(A + r0 * KCB + swz0);
+        af[mi][1] = *reinterpret_cast<const uint32_t*>(A + r1 * KCB + swz0);
+        af[mi][2] = *reinterpret_cast<const uint32_t*>(A + r0 * KCB + swz1);
+        af[mi][3] = *reinterpret_cast<const uint32_t*>(A + r1 * KCB + swz1);
+        const int ar = r0 + 8 * (lane & 1);
+        sfa[mi] = (uint32_t)S[ar * (KC / 32) + b0] | ((uint32_t)S[ar * (KC / 32) + b1] << 8);
+      }
+#pragma unroll
+      for (int mat = 0; mat < 2; ++mat) {
+        const uint32_t sfb0 = sw[u][mat] & 0xFFFFu, sfb1 = sw[u][mat] >> 16;
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi)
+          if (mi < mt) {
+            mma_mxf4_k64(acc[mi][2 * mat + 0], af[mi][0], af[mi][1], af[mi][2], af[mi][3],
+                         w[u][mat].x, w[u][mat].y, sfa[mi], sfb0);
+            mma_mxf4_k64(acc[mi][2 * mat + 1], af[mi][0], af[mi][1], af[mi][2], af[mi][3],
+                         w[u][mat].z, w[u][mat].w, sfa[mi], sfb1);
+          }
+      }
+    }
+  };
+
+  load_a(0, 0);
+  load_w(wa, sa, 0);
+  for (int c = 0; c < NCH; c += 2) {
+    load_a(1, c + 1);
+    load_w(wb, sb, (c + 1) * KU);
+    cp_async_wait<1>();
+    __syncthreads();
+    compute(wa, sa, 0, c * KU);
+    __syncthreads();
+    if (c + 2 < NCH) {
+      load_a(0, c + 2);
+      load_w(wa, sa, (c + 2) * KU);
+      cp_async_wait<1>();
+    } else {
+      cp_async_wait<0>();
+    }
+    __syncthreads();
+    compute(wb, sb, 1, (c + 1) * KU);
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+    for (int h = 0; h < 2; ++h)
+#pragma unroll
+      for (int hr = 0; hr < 2; ++hr) {
+        const int r = mi * 16 + g + 8 * hr, col = 16 * warp + 8 * h + 2 * t;
+        const float rw = srw[r];
+        float v[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const float gt = __bfloat162float(__float2bfloat16_rn(acc[mi][h][2 * hr + j]));
+          const float up = __bfloat162float(__float2bfloat16_rn(acc[mi][2 + h][2 * hr + j]));
+          v[j] = rw * swiglu(gt, up);
+        }
+        *reinterpret_cast<uint32_t*>(&sH[r][col]) = pack_bf16x2(v[0], v[1]);
+      }
+  __syncthreads();
+  for (int u = warp; u < rows * 2; u += 4) {
+    const int r = u >> 1, jb = u & 1;
+    const float v = bf2f(sH[r][32 * jb + lane]);
+    warp_quant_mxf4_perm(v, reinterpret_cast<uint32_t*>(a.hq + (size_t)(base + r) * (kInterP / 2) + q * 32 + 16 * jb),
+                         a.hs + (size_t)(base + r) * kKB2P + q * 2 + jb);
+  }
+}
+
 // The fused combine for one (column block, row group) whose picks are all done: per row, the outputs
 // summed in ascending expert id in fp32, then the shared expert; 16 threads per row, 8 columns each.
 // The dout lines are dead afterwards and leave L2 without a write-back.
@@ -1661,6 +1850,147 @@ __global__ void __launch_bounds__(128) k_moe_down_g_at(MoePArgs a, void* __restr
   }
 }
 
+// Blackwell native 488-TFLOPS MXFP4 x MXFP4 atomic-strip down kernel (DSGB10_PF_MOE_FP4=1).
+// Stride 304 = 288 + 16 B (76 banks = 12 mod 32) gives 0 shared-memory bank conflicts and halves SMEM (20.9 KB).
+constexpr int kInterP4 = kInterP / 2;
+constexpr int kDownAtFp4Ld = kInterP4 + 16;  // 304 bytes
+constexpr int kDownAtFp4Smem = kTileRows * kDownAtFp4Ld + kTileRows * kKB2P + kTileRows * 4;
+
+template <int D, bool H, bool CS, bool kBf16Strip>
+__global__ void __launch_bounds__(128) k_moe_down_g_at_fp4(MoePArgs a, void* __restrict__ y_strip_v, int strip_cols) {
+  constexpr int LDA = kDownAtFp4Ld, NS = kP2P;
+  static_assert(NS % D == 0, "the ring holds whole steps of a column block");
+  extern __shared__ __align__(16) uint8_t dsm[];
+  uint8_t* sA = dsm;
+  uint8_t* sS = dsm + kTileRows * LDA;
+  int* sTok = reinterpret_cast<int*>(dsm + kTileRows * LDA + kTileRows * kKB2P);
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  pdl_launch_dependents();
+  pdl_wait();
+  const int tile = blockIdx.y;
+  const int4 te = a.tiles[tile];
+  if (tile >= *a.ntiles) return;
+  const int cb1 = a.cb0 + blockIdx.x * a.gcb, nb = min(a.gcb, a.cb0 + a.ncb - cb1);
+  const int e = te.x, base = te.y, rows = te.z;
+  const int mt = (rows + 15) / 16;
+  const uint64_t pol_w = l2_policy((a.l2 & 2) && te.w <= kTileRows), pol_h = l2_policy(a.l2 & 4 ? 2 : 0);
+  if (tid < rows) sTok[tid] = a.perm_tok[base + tid];
+  const uint32_t sA0 = smem_addr(sA);
+  for (int i = tid; i < kTileRows * kKB2P; i += 128) {
+    const int r = i / kKB2P, blk = i % kKB2P;
+    cp_async16<H>(sA0 + r * LDA + 16 * blk,
+                  a.hq + (size_t)(base + (r < rows ? r : 0)) * kInterP4 + 16 * blk, r < rows, pol_h);
+    sS[i] = r < rows ? a.hs[(size_t)(base + r) * kKB2P + blk] : 127;
+  }
+  cp_async_commit();
+  __shared__ uint32_t sfl[CS ? 4 : 1][10][2];
+  const uint32_t* c0 = nullptr;
+  if constexpr (CS) {
+    c0 = a.w.c2.code + ((size_t)e * kT2P + cb1 * 8 + 2 * warp) * kB2P;
+    if (lane < nb) {
+      sfl[CS ? warp : 0][lane][0] = __ldg(c0 + (size_t)(8 * lane + 0) * kB2P + kP2P);
+      sfl[CS ? warp : 0][lane][1] = __ldg(c0 + (size_t)(8 * lane + 1) * kB2P + kP2P);
+    }
+    __syncwarp();
+  }
+  const uint8_t* w0 = a.w.w2 + (size_t)e * kW2P + ((size_t)(cb1 * 8 + 2 * warp) * kP2P * 32 + lane) * 16;
+  const uint8_t* s0 = a.w.s2 + (size_t)e * kS2P + ((size_t)(cb1 * 8 + 2 * warp) * kP2P * 8 + g) * 4;
+  uint4 w[D][2];
+  uint32_t s[D][2];
+  auto load = [&](int j, int b, int p) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const size_t st = (size_t)(8 * b + i) * kP2P + p;
+      w[j][i] = ldg128<H>(w0 + st * 512, pol_w);
+      if constexpr (CS)
+        s[j][i] = ldg32_sel<H>(sfl[CS ? warp : 0][b][i], 1u << p, s0 + st * 32, c0 + (size_t)(8 * b + i) * kB2P + p, pol_w);
+      else
+        s[j][i] = ldg32<H>(s0 + st * 32, pol_w);
+    }
+  };
+#pragma unroll
+  for (int j = 0; j < D; ++j) load(j, 0, j);
+  cp_async_wait<0>();
+  __syncthreads();
+  float acc[4][4][4];
+  for (int b = 0; b < nb; ++b) {
+    const uint32_t fl0 = CS ? sfl[CS ? warp : 0][b][0] : 0u;
+    const uint32_t fl1 = CS ? sfl[CS ? warp : 0][b][1] : 0u;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+      for (int j = 0; j < 4; ++j) acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.f;
+#pragma unroll
+    for (int p = 0; p < NS; ++p) {
+      constexpr int kD = D;
+      const int j = p % kD;
+      uint32_t sw[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        sw[i] = s[j][i];
+        if constexpr (CS)
+          if (!((i ? fl1 : fl0) >> p & 1u)) sw[i] = ((s[j][i] >> g) & 0x01010101u) + a.w.c2.base4;
+      }
+      const int b0 = 2 * p, b1 = 2 * p + 1;
+      uint32_t af[4][4], sfa[4];
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        if (mi >= mt) break;
+        const int r0 = mi * 16 + g, r1 = r0 + 8;
+        af[mi][0] = *reinterpret_cast<const uint32_t*>(sA + r0 * LDA + 16 * b0 + 4 * t);
+        af[mi][1] = *reinterpret_cast<const uint32_t*>(sA + r1 * LDA + 16 * b0 + 4 * t);
+        af[mi][2] = *reinterpret_cast<const uint32_t*>(sA + r0 * LDA + 16 * b1 + 4 * t);
+        af[mi][3] = *reinterpret_cast<const uint32_t*>(sA + r1 * LDA + 16 * b1 + 4 * t);
+        const int ar = r0 + 8 * (lane & 1);
+        sfa[mi] = (uint32_t)sS[ar * kKB2P + b0] | ((uint32_t)sS[ar * kKB2P + b1] << 8);
+      }
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const uint32_t sfb0 = sw[i] & 0xFFFFu, sfb1 = sw[i] >> 16;
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi)
+          if (mi < mt) {
+            mma_mxf4_k64(acc[mi][2 * i + 0], af[mi][0], af[mi][1], af[mi][2], af[mi][3],
+                         w[j][i].x, w[j][i].y, sfa[mi], sfb0);
+            mma_mxf4_k64(acc[mi][2 * i + 1], af[mi][0], af[mi][1], af[mi][2], af[mi][3],
+                         w[j][i].z, w[j][i].w, sfa[mi], sfb1);
+          }
+      }
+      if (b + (p + D) / NS < nb) load(j, b + (p + D) / NS, (p + D) % NS);
+    }
+    const int c_off = (cb1 - a.cb0 + b) * 128 + 32 * warp + 2 * t;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      if (mi >= mt) break;
+      const int r0 = mi * 16 + g, r1 = r0 + 8;
+      if (r0 < rows) {
+        const size_t idx0 = (size_t)sTok[r0] * strip_cols + c_off;
+        if constexpr (kBf16Strip) {
+          __nv_bfloat16* p0 = static_cast<__nv_bfloat16*>(y_strip_v) + idx0;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) red_add_bf16x2(p0 + 8 * j, acc[mi][j][0], acc[mi][j][1]);
+        } else {
+          float* p0 = static_cast<float*>(y_strip_v) + idx0;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) red_add_f32x2(p0 + 8 * j, acc[mi][j][0], acc[mi][j][1]);
+        }
+      }
+      if (r1 < rows) {
+        const size_t idx1 = (size_t)sTok[r1] * strip_cols + c_off;
+        if constexpr (kBf16Strip) {
+          __nv_bfloat16* p1 = static_cast<__nv_bfloat16*>(y_strip_v) + idx1;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) red_add_bf16x2(p1 + 8 * j, acc[mi][j][2], acc[mi][j][3]);
+        } else {
+          float* p1 = static_cast<float*>(y_strip_v) + idx1;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) red_add_f32x2(p1 + 8 * j, acc[mi][j][2], acc[mi][j][3]);
+        }
+      }
+    }
+  }
+}
+
 struct StripRsArgs {
   const void* y_strip;
   const __nv_bfloat16 *shout, *sh_sub;
@@ -2081,8 +2411,13 @@ void moe_combine_rs(const comm::DevChannel& ch, void* ws, int M, int E, int rq, 
   CUDA_CHECK(cudaGetLastError());
 }
 
+void quant_mxf4_perm_p(const __nv_bfloat16* x, int M, int K, uint8_t* xq4, uint8_t* xs4, cudaStream_t st) {
+  if (M < 1 || K % 32) die("quant_mxf4_perm_p: M=%d K=%d", M, K);
+  launch_pdl(k_quant_mxf4_perm, dim3(M), dim3(128), 0, st, true, x, M, K, xq4, xs4);
+}
+
 void moe_prefill_down_at(void* ws, int M, int E, const MoeWeights& w, void* y_strip, bool bf16_strip, int col0,
-                         int cols, cudaStream_t st) {
+                         int cols, cudaStream_t st, bool fp4_act) {
   if (col0 % 128 || cols % 128 || cols < 128 || col0 + cols > kDimP || cols > 1280)
     die("moe_prefill_down_at: columns %d +%d", col0, cols);
   const MoePWs b = carve(ws, M, E);
@@ -2093,6 +2428,21 @@ void moe_prefill_down_at(void* ws, int M, int E, const MoeWeights& w, void* y_st
              b.perm_w, b.pos_of, b.hq, b.hs, b.dout, b.shout, nullptr, b.done, cb0, ncb, l2, ncb, 0};
   const bool h = l2 != 0, cs2 = w.c2.code != nullptr;
   using K = void (*)(MoePArgs, void*, int);
+  if (fp4_act) {
+    static const K ks4[2][2][2][2] = {
+        {{{k_moe_down_g_at_fp4<3, false, false, false>, k_moe_down_g_at_fp4<3, false, false, true>},
+          {k_moe_down_g_at_fp4<3, false, true, false>, k_moe_down_g_at_fp4<3, false, true, true>}},
+         {{k_moe_down_g_at_fp4<3, true, false, false>, k_moe_down_g_at_fp4<3, true, false, true>},
+          {k_moe_down_g_at_fp4<3, true, true, false>, k_moe_down_g_at_fp4<3, true, true, true>}}},
+        {{{k_moe_down_g_at_fp4<9, false, false, false>, k_moe_down_g_at_fp4<9, false, false, true>},
+          {k_moe_down_g_at_fp4<9, false, true, false>, k_moe_down_g_at_fp4<9, false, true, true>}},
+         {{k_moe_down_g_at_fp4<9, true, false, false>, k_moe_down_g_at_fp4<9, true, false, true>},
+          {k_moe_down_g_at_fp4<9, true, true, false>, k_moe_down_g_at_fp4<9, true, true, true>}}},
+    };
+    launch_pdl(ks4[g_tune.dring == 9][h][cs2][bf16_strip], dim3(1, maxt), dim3(128), kDownAtFp4Smem, st, true, a,
+               y_strip, cols);
+    return;
+  }
   static const K ks[2][2][2][2] = {
       {{{k_moe_down_g_at<3, false, false, false>, k_moe_down_g_at<3, false, false, true>},
         {k_moe_down_g_at<3, false, true, false>, k_moe_down_g_at<3, false, true, true>}},
@@ -2173,10 +2523,16 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   const bool h = l2 != 0;
   // the routed scales from their code when the weights carry it (k_moe_down_g, a tuning, reads them raw)
   const bool cs13 = w.c1.code && w.c3.code, cs2 = w.c2.code != nullptr;
-  if (cfg.phases & 4)
-    launch_pdl(cs13 ? (h ? k_moe_up_p<4, true, true> : k_moe_up_p<4, false, true>)
-                    : (h ? k_moe_up_p<4, true> : k_moe_up_p<4, false>),
-               dim3(kInterP / 64, maxt), dim3(128), 0, st, true, a);
+  if (cfg.phases & 4) {
+    if (cfg.fp4_act)
+      launch_pdl(cs13 ? (h ? k_moe_up_p_fp4<4, true, true> : k_moe_up_p_fp4<4, false, true>)
+                      : (h ? k_moe_up_p_fp4<4, true> : k_moe_up_p_fp4<4, false>),
+                 dim3(kInterP / 64, maxt), dim3(128), 0, st, true, a);
+    else
+      launch_pdl(cs13 ? (h ? k_moe_up_p<4, true, true> : k_moe_up_p<4, false, true>)
+                      : (h ? k_moe_up_p<4, true> : k_moe_up_p<4, false>),
+                 dim3(kInterP / 64, maxt), dim3(128), 0, st, true, a);
+  }
   if (fork) CUDA_CHECK(cudaStreamWaitEvent(st, ev[1], 0));
   if (cfg.phases & 8) {  // with the combine fused, after the shared expert (above)
     const int G = g_tune.dgrp >= 0 ? g_tune.dgrp : fused ? kDownGroupF : g_tune.down_m > 0 && M >= g_tune.down_m ? 10 : kDownGroup;

@@ -59,6 +59,7 @@ struct Prefill {
   int moe_at = 0;            // DSGB10_PF_MOE_AT=G (4,5,8,10): L2-resident atomic strip combine + RS
   bool moe_at_bf16 = false;  // DSGB10_PF_MOE_AT_BF16=1: bf16 L2-resident strip (half L2 footprint!)
   bool moe_bf16rs = false;   // DSGB10_PF_MOE_BF16RS=1: bf16 wire in moe_strip_rs / moe_combine_rs
+  bool moe_fp4 = false;      // DSGB10_PF_MOE_FP4=1: 488-TFLOPS MXFP4xMXFP4 MoE prefill + half-size MXFP4 agF
   bool prof = false;         // DSGB10_PF_PROF=1: per-stage ms breakdown on rank 0
   enum ProfStage {
     kPrWqa, kPrAgAttn, kPrQproj, kPrKv, kPrIdx, kPrAttn, kPrWoa, kPrWob, kPrAttnBnd,
@@ -78,7 +79,7 @@ struct Prefill {
   // every row
   bf16 *part, *qa, *kvx, *qr, *q, *o;
   float *ckvf, *cscf, *rwts, *ymoe;
-  uint8_t *yq, *ys, *qq, *qs, *oq, *os, *gath;
+  uint8_t *yq, *ys, *yq4 = nullptr, *ys4 = nullptr, *qq, *qs, *oq, *os, *gath;
   uint8_t *oqa, *osa;  // every rank's wo_a output (act_quant) for this rank's rows: [rank][Q][2048], scales
   uint8_t *lin_kv, *lin_sc;  // one layer's window: up to 127 positions before the chunk, then the chunk
   int *tok, *pos, *ridx, *counters, *topk_mine, *topk[kIdxSlots], *pool;

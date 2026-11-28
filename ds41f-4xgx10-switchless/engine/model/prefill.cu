@@ -67,9 +67,11 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     p.moe_at_bf16 = atb_e && std::atoi(atb_e) != 0;
     const char* bf_e = std::getenv("DSGB10_PF_MOE_BF16RS");
     p.moe_bf16rs = bf_e && std::atoi(bf_e) != 0;
-    if (rank == 0 && (p.dp_attn || p.dp_sh || p.moe_at || p.moe_bf16rs))
-      std::printf("pf: rank 0: dp_attn=%d dp_sh=%d moe_at=%d at_bf16=%d bf16rs=%d\n", (int)p.dp_attn, (int)p.dp_sh,
-                  p.moe_at, (int)p.moe_at_bf16, (int)p.moe_bf16rs);
+    const char* fp4_e = std::getenv("DSGB10_PF_MOE_FP4");
+    p.moe_fp4 = fp4_e && std::atoi(fp4_e) != 0;
+    if (rank == 0 && (p.dp_attn || p.dp_sh || p.moe_at || p.moe_bf16rs || p.moe_fp4))
+      std::printf("pf: rank 0: dp_attn=%d dp_sh=%d moe_at=%d at_bf16=%d bf16rs=%d moe_fp4=%d\n", (int)p.dp_attn,
+                  (int)p.dp_sh, p.moe_at, (int)p.moe_at_bf16, (int)p.moe_bf16rs, (int)p.moe_fp4);
     const char* pr_e = std::getenv("DSGB10_PF_PROF");
     p.prof = rank == 0 && pr_e && std::atoi(pr_e) != 0;
     if (p.prof) {
@@ -106,6 +108,10 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.ymoe = dalloc<float>((size_t)4 * q_rows(mf) * kDim);
   p.yq = dalloc<uint8_t>((size_t)M4 * kDim);
   p.ys = dalloc<uint8_t>((size_t)M4 * kDim / 32);
+  if (p.moe_fp4) {
+    p.yq4 = dalloc<uint8_t>((size_t)M4 * (kDim / 2));
+    p.ys4 = dalloc<uint8_t>((size_t)M4 * (kDim / 32));
+  }
   p.qq = dalloc<uint8_t>((size_t)M4 * kQLora);
   p.qs = dalloc<uint8_t>((size_t)M4 * kQLora / 32);
   p.oq = dalloc<uint8_t>((size_t)M4 * kOPart);
@@ -738,13 +744,19 @@ void Model::Impl::ffn_p(int L, int M) {
   }
   const bool fuses = dsk::moe_prefill_fuses(M);
   const bool dp_sh = p.dp_sh && L < 20 && !fuses;
+  const bool moe_fp4 = p.moe_fp4 && L < 20 && !fuses && p.moe_at > 0;
   const PLayer& g = p.pl[L];
   if (pr) prof_rec(p, Prefill::kPrAgFfn, st);
-  // every row's act_quant and routes for the MoE
-  const comm::AgSeg ag[4] = {{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
-                             {p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)},
-                             {p.ridx + (size_t)r0 * kTopK, p.ridx, (size_t)Q * kTopK * 4},
-                             {p.rwts + (size_t)r0 * kTopK, p.rwts, (size_t)Q * kTopK * 4}};
+  if (moe_fp4 && n > 0)
+    dsk::quant_mxf4_perm_p(p.y, n, kDim, p.yq4 + (size_t)r0 * (kDim / 2), p.ys4 + (size_t)r0 * (kDim / 32), st);
+  // every row's act_quant (half-size MXFP4 when moe_fp4) and routes for the MoE
+  const comm::AgSeg ag[4] = {
+      moe_fp4 ? comm::AgSeg{p.yq4 + (size_t)r0 * (kDim / 2), p.yq4, (size_t)Q * (kDim / 2)}
+              : comm::AgSeg{p.yq + (size_t)r0 * kDim, p.yq, (size_t)Q * kDim},
+      moe_fp4 ? comm::AgSeg{p.ys4 + (size_t)r0 * (kDim / 32), p.ys4, (size_t)Q * (kDim / 32)}
+              : comm::AgSeg{p.ys + (size_t)r0 * (kDim / 32), p.ys, (size_t)Q * (kDim / 32)},
+      {p.ridx + (size_t)r0 * kTopK, p.ridx, (size_t)Q * kTopK * 4},
+      {p.rwts + (size_t)r0 * kTopK, p.rwts, (size_t)Q * kTopK * 4}};
   if (dp_sh) {
     // Overlap replicated shared expert on own n rows with the FFN input all-gather on comm stream
     cs_after(p, st, 0);
@@ -765,7 +777,9 @@ void Model::Impl::ffn_p(int L, int M) {
   if (pr) prof_rec(p, Prefill::kPrMoeUp, st);
   dsk::MoePCfg mc;
   mc.phases = dp_sh ? (1 | 4) : (1 | 2 | 4);
-  dsk::moe_prefill(p.yq, p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws, p.ymoe, st, mc);
+  mc.fp4_act = moe_fp4;
+  dsk::moe_prefill(moe_fp4 ? p.yq4 : p.yq, moe_fp4 ? p.ys4 : p.ys, M, p.ridx, p.rwts, kExperts, w.moe, p.moe_ws,
+                   p.ymoe, st, mc);
   if (pr) prof_rec(p, Prefill::kPrMoeDownRs, st);
   if (!fuses && p.moe_at > 0) {
     const int ng = p.moe_at, scols = kDim / ng;
@@ -774,7 +788,7 @@ void Model::Impl::ffn_p(int L, int M) {
       if (c >= 2) CUDA_CHECK(cudaStreamWaitEvent(st, p.ev_rs_done[c & 1], 0));
       void* sbuf = p.ymoe_strip[c & 1];
       CUDA_CHECK(cudaMemsetAsync(sbuf, 0, strip_bytes, st));
-      dsk::moe_prefill_down_at(p.moe_ws, M, kExperts, w.moe, sbuf, p.moe_at_bf16, c * scols, scols, st);
+      dsk::moe_prefill_down_at(p.moe_ws, M, kExperts, w.moe, sbuf, p.moe_at_bf16, c * scols, scols, st, moe_fp4);
       cs_after(p, st, c);
       dsk::moe_strip_rs(ch, p.moe_ws, sbuf, p.moe_at_bf16, !dp_sh, dp_sh ? p.sh_sub : nullptr, M, kExperts, Q,
                         c * scols, scols, p.sub, kDim, p.moe_bf16rs, p.cs, pf_rsb()[1]);
