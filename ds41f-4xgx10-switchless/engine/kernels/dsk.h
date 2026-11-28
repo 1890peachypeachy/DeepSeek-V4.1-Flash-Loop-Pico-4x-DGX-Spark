@@ -187,6 +187,9 @@ void gemv_mxf4(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, c
                __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st);
 void gemv_mxf4_woa(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
                    int group_rows, uint8_t* oq, uint8_t* os, GemvCfg cfg, cudaStream_t st);
+// Wave 5B: 488-TFLOPS Blackwell MXFP4 x MXFP4 prefill GEMM (linear-nibble xq4 + L3 MXFP4 weights).
+void gemm_mxf4_k64_p(const uint8_t* xq4, const uint8_t* xs4, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
+                     __nv_bfloat16* y, cudaStream_t st);
 
 // ---- norm_router.cu
 // y = bf16(w * (x * rsqrt(mean(x^2) + eps))), fp32 math, rows of D (multiple of 256, <= 8192);
@@ -316,7 +319,7 @@ void gemm_bf16_rows_p(const __nv_bfloat16* x, int M, int K, const uint16_t* W0, 
 void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
                 __nv_bfloat16* y, uint8_t* q, uint8_t* qs, cudaStream_t st);
 void gemm_woa_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,
-                    int group_rows, uint8_t* q, uint8_t* qs, cudaStream_t st);
+                    int group_rows, uint8_t* q, uint8_t* qs, cudaStream_t st, bool fp4_out = false);
 
 // wide64: gemv_fp8w_f32's matrix (FP8 L1 tiles, [N/32][K/32] scales, widened to bf16) as a GEMM, fp32 out, for
 // up to 128 rows in one read of W (DSpark's FP8 head in the one-pass drafter). N a multiple of 64.

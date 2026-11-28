@@ -374,4 +374,125 @@ void gemv_mxf4_woa(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W
              group_rows, nullptr, oq, os, cfg.wn, cfg.wk);
 }
 
+
+namespace {
+
+// Wave 5B: Blackwell 488-TFLOPS MXFP4 x MXFP4 prefill GEMM (BM=64, BN=128, 4 warps, 3 CTAs/SM, REG:140 STACK:0, L2-cached W4).
+__global__ void __launch_bounds__(128, 3) k_gemm_mxf4_k64_p(
+    const uint8_t* __restrict__ xq4, const uint8_t* __restrict__ xs4, int M,
+    const uint8_t* __restrict__ W4, const uint8_t* __restrict__ S4,
+    int N, int K, __nv_bfloat16* __restrict__ yb) {
+  constexpr int kStages = 2;
+  extern __shared__ __align__(16) uint8_t smem[];
+  uint8_t* sA0 = smem;
+  uint8_t* sS0 = smem + kStages * 2048;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const int m0 = blockIdx.x * 64;
+  const int n0 = blockIdx.y * 128 + 32 * warp;
+  const int mt = min(4, (M - m0 + 15) / 16);
+  const int P = K / 64, KB = K / 32, ldx = K / 2;
+
+  const uint8_t* w0row = W4 + ((size_t)(n0 / 16 + 0) * P * 32 + lane) * 16;
+  const uint8_t* s0row = S4 + ((size_t)(n0 / 16 + 0) * P * 8 + g) * 4;
+  const uint8_t* w1row = W4 + ((size_t)(n0 / 16 + 1) * P * 32 + lane) * 16;
+  const uint8_t* s1row = S4 + ((size_t)(n0 / 16 + 1) * P * 8 + g) * 4;
+
+  float acc[4][4][4];
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      acc[mi][j][0] = acc[mi][j][1] = acc[mi][j][2] = acc[mi][j][3] = 0.f;
+
+  const uint32_t sA_base = static_cast<uint32_t>(__cvta_generic_to_shared(sA0));
+  auto load_a = [&](int buf, int p) {
+    const int r = tid >> 1, blk = tid & 1;
+    const int gr = m0 + r;
+    const uint8_t* src = xq4 + (size_t)(gr < M ? gr : 0) * ldx + p * 32 + blk * 16;
+    const uint32_t dst = sA_base + buf * 2048u + r * 32 + blk * 16;
+    const int sz = gr < M ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(sz));
+    asm volatile("cp.async.commit_group;\n");
+    sS0[buf * 128 + tid] = (gr < M) ? __ldg(xs4 + (size_t)gr * KB + 2 * p + blk) : 127u;
+  };
+
+  uint4 wa0, wa1, wb0, wb1;
+  uint32_t sa0, sa1, sb0, sb1;
+  auto load_w = [&](int p, uint4& w0, uint32_t& s0, uint4& w1, uint32_t& s1) {
+    w0 = __ldg(reinterpret_cast<const uint4*>(w0row + (size_t)p * 512));
+    s0 = __ldg(reinterpret_cast<const uint32_t*>(s0row + (size_t)p * 32));
+    w1 = __ldg(reinterpret_cast<const uint4*>(w1row + (size_t)p * 512));
+    s1 = __ldg(reinterpret_cast<const uint32_t*>(s1row + (size_t)p * 32));
+  };
+
+  pdl_launch_dependents();
+  pdl_wait();
+
+  load_a(0, 0);
+  load_w(0, wa0, sa0, wa1, sa1);
+  for (int p = 0; p < P; ++p) {
+    const int buf = p & 1;
+    if (p + 1 < P) {
+      load_a(buf ^ 1, p + 1);
+      load_w(p + 1, wb0, sb0, wb1, sb1);
+      asm volatile("cp.async.wait_group 1;\n");
+    } else {
+      asm volatile("cp.async.wait_group 0;\n");
+    }
+    __syncthreads();
+
+    const uint8_t* A = sA0 + buf * 2048;
+    const uint8_t* S = sS0 + buf * 128;
+    uint32_t af[4][4], sfa[4];
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      if (mi >= mt) break;
+      const int r0 = mi * 16 + g, r1 = r0 + 8;
+      af[mi][0] = *reinterpret_cast<const uint32_t*>(A + r0 * 32 + 4 * t);
+      af[mi][1] = *reinterpret_cast<const uint32_t*>(A + r1 * 32 + 4 * t);
+      af[mi][2] = *reinterpret_cast<const uint32_t*>(A + r0 * 32 + 16 + 4 * t);
+      af[mi][3] = *reinterpret_cast<const uint32_t*>(A + r1 * 32 + 16 + 4 * t);
+      const int ar = r0 + 8 * (lane & 1);
+      sfa[mi] = (uint32_t)S[ar * 2 + 0] | ((uint32_t)S[ar * 2 + 1] << 8);
+    }
+    const uint32_t sf00 = sa0 & 0xFFFFu, sf01 = sa0 >> 16;
+    const uint32_t sf10 = sa1 & 0xFFFFu, sf11 = sa1 >> 16;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      if (mi < mt) {
+        mma_mxf4_k64(acc[mi][0], af[mi][0], af[mi][1], af[mi][2], af[mi][3], wa0.x, wa0.y, sfa[mi], sf00);
+        mma_mxf4_k64(acc[mi][1], af[mi][0], af[mi][1], af[mi][2], af[mi][3], wa0.z, wa0.w, sfa[mi], sf01);
+        mma_mxf4_k64(acc[mi][2], af[mi][0], af[mi][1], af[mi][2], af[mi][3], wa1.x, wa1.y, sfa[mi], sf10);
+        mma_mxf4_k64(acc[mi][3], af[mi][0], af[mi][1], af[mi][2], af[mi][3], wa1.z, wa1.w, sfa[mi], sf11);
+      }
+    }
+    wa0 = wb0; sa0 = sb0; wa1 = wb1; sa1 = sb1;
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi) {
+    if (mi >= mt) break;
+    const int r0 = m0 + 16 * mi + g, r1 = r0 + 8;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int c0 = n0 + 8 * j + 2 * t;
+      if (r0 < M)
+        *reinterpret_cast<__nv_bfloat162*>(yb + (size_t)r0 * N + c0) =
+            __floats2bfloat162_rn(acc[mi][j][0], acc[mi][j][1]);
+      if (r1 < M)
+        *reinterpret_cast<__nv_bfloat162*>(yb + (size_t)r1 * N + c0) =
+            __floats2bfloat162_rn(acc[mi][j][2], acc[mi][j][3]);
+    }
+  }
+}
+
+}  // namespace
+
+void gemm_mxf4_k64_p(const uint8_t* xq4, const uint8_t* xs4, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
+                     __nv_bfloat16* y, cudaStream_t st) {
+  if (M < 1 || N % 128 || K % 64) die("gemm_mxf4_k64_p: M=%d N=%d K=%d", M, N, K);
+  launch_pdl(k_gemm_mxf4_k64_p, dim3((M + 63) / 64, N / 128), dim3(128), 4352, st, true, xq4, xs4, M, W4, S4, N, K, y);
+}
+
 }  // namespace dsk

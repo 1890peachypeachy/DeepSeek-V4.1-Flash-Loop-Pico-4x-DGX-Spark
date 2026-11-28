@@ -69,9 +69,12 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
     p.moe_bf16rs = bf_e && std::atoi(bf_e) != 0;
     const char* fp4_e = std::getenv("DSGB10_PF_MOE_FP4");
     p.moe_fp4 = fp4_e && std::atoi(fp4_e) != 0;
-    if (rank == 0 && (p.dp_attn || p.dp_sh || p.moe_at || p.moe_bf16rs || p.moe_fp4))
-      std::printf("pf: rank 0: dp_attn=%d dp_sh=%d moe_at=%d at_bf16=%d bf16rs=%d moe_fp4=%d\n", (int)p.dp_attn,
-                  (int)p.dp_sh, p.moe_at, (int)p.moe_at_bf16, (int)p.moe_bf16rs, (int)p.moe_fp4);
+    const char* dfp4_e = std::getenv("DSGB10_PF_DENSE_FP4");
+    p.dense_fp4 = dfp4_e ? std::atoi(dfp4_e) : 0;
+    if (rank == 0 && (p.dp_attn || p.dp_sh || p.moe_at || p.moe_bf16rs || p.moe_fp4 || p.dense_fp4))
+      std::printf("pf: rank 0: dp_attn=%d dp_sh=%d moe_at=%d at_bf16=%d bf16rs=%d moe_fp4=%d dense_fp4=%d\n",
+                  (int)p.dp_attn, (int)p.dp_sh, p.moe_at, (int)p.moe_at_bf16, (int)p.moe_bf16rs, (int)p.moe_fp4,
+                  p.dense_fp4);
     const char* pr_e = std::getenv("DSGB10_PF_PROF");
     p.prof = rank == 0 && pr_e && std::atoi(pr_e) != 0;
     if (p.prof) {
@@ -246,6 +249,18 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
                                      cudaMemcpyDeviceToDevice, st));
         CUDA_CHECK(cudaMemcpy2DAsync(g.sob_all + r * srow_p, srow_f, tmp_sob + r * sslice, srow_p, srow_p, kDim / 32,
                                      cudaMemcpyDeviceToDevice, st));
+      }
+      if (p.dense_fp4 && L >= 2) {
+        auto mk4 = [&](uint8_t*& W8, uint8_t*& S8, int N, int K, uint8_t*& W4, uint8_t*& S4) {
+          W4 = dalloc<uint8_t>((size_t)N * K / 2);
+          S4 = dalloc<uint8_t>((size_t)N * K / 32);
+          dsk::quant_fp8_to_mxf4_l3(W8, S8, W4, S4, N, K, st);
+          CUDA_CHECK(cudaStreamSynchronize(st));
+          cudaFree(W8); cudaFree(S8);
+          W8 = nullptr; S8 = nullptr;
+        };
+        if (p.dense_fp4 & 1) mk4(g.wqb, g.sqb, kRanks * kQ, kQLora, g.wqb_4, g.sqb_4);
+        if ((p.dense_fp4 & 4) && p.woa_fp8) mk4(g.wob_all, g.sob_all, kDim, kRanks * kOPart, g.wob_4, g.sob_4);
       }
     }
     if (kv_src(L)) {  // this rank's 128 rows of each compressor matrix, gathered, then tiled
@@ -583,9 +598,14 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
     if (pr) prof_rec(p, Prefill::kPrQproj, st);
     if (n > 0) {
       attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);
-      dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
-      const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
-      dsk::gemm_fp8_p(p.qq, p.qs, n, &qseg, 1, kQLora, st);
+      if (g.wqb_4) {
+        dsk::quant_mxf4_perm_p(p.qr, n, kQLora, p.qq, p.qs, st);
+        dsk::gemm_mxf4_k64_p(p.qq, p.qs, n, g.wqb_4, g.sqb_4, kRanks * kQ, kQLora, p.q, st);
+      } else {
+        dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
+        const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
+        dsk::gemm_fp8_p(p.qq, p.qs, n, &qseg, 1, kQLora, st);
+      }
     }
     rs_join(p, st);
     if (pr) prof_rec(p, Prefill::kPrKv, st);
@@ -621,13 +641,18 @@ void Model::Impl::attention_p(int L, int a, int M, const std::vector<std::pair<i
       if (p.woa_fp8) {
         const uint8_t* oq = reinterpret_cast<const uint8_t*>(p.o);
         const uint8_t* os = oq + (size_t)n * (kRanks * kQ);
-        dsk::gemm_woa_fp8_p(oq, os, n, g.woa, g.soa, kRanks * kOPart, kWoaK, kOGroupRows, p.oq, p.os, st);
+        dsk::gemm_woa_fp8_p(oq, os, n, g.woa, g.soa, kRanks * kOPart, kWoaK, kOGroupRows, p.oq, p.os, st,
+                            g.wob_4 != nullptr);
       } else {
         dsk::gemm_woa_p(p.o, n, g.woa, g.soa, kRanks * kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
       }
       if (pr) prof_rec(p, Prefill::kPrWob, st);
-      const dsk::Fp8Seg wob_seg{g.wob_all, g.sob_all, p.sub, kDim};
-      dsk::gemm_fp8_p(p.oq, p.os, n, &wob_seg, 1, kRanks * kOPart, st);
+      if (g.wob_4) {
+        dsk::gemm_mxf4_k64_p(p.oq, p.os, n, g.wob_4, g.sob_4, kDim, kRanks * kOPart, p.sub, st);
+      } else {
+        const dsk::Fp8Seg wob_seg{g.wob_all, g.sob_all, p.sub, kDim};
+        dsk::gemm_fp8_p(p.oq, p.os, n, &wob_seg, 1, kRanks * kOPart, st);
+      }
       if (pr) prof_rec(p, Prefill::kPrAttnBnd, st);
       boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
     } else if (pr) {

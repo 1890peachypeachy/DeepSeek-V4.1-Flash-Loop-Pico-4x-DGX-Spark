@@ -44,6 +44,8 @@ struct PLayer {
   uint8_t *wqb = nullptr, *sqb = nullptr;         // wq_b [32768][1280] (L1), scales
   uint8_t *woa = nullptr, *soa = nullptr;         // wo_a [8192][4096] (L1), scales
   uint8_t *wob_all = nullptr, *sob_all = nullptr; // wo_b [5120][8192] (L1, K-interleaved), scales
+  uint8_t *wqb_4 = nullptr, *sqb_4 = nullptr;     // Wave 5B: L3 MXFP4 prefill dense (L=2..19)
+  uint8_t *wob_4 = nullptr, *sob_4 = nullptr;
   float* sink = nullptr;                          // [64]
   // DP=4 encoder shared expert (DSGB10_PF_SH=1, layers 0..19): overlapped with FFN all-gather
   uint8_t *sh_w1 = nullptr, *sh_s1 = nullptr, *sh_w3 = nullptr, *sh_s3 = nullptr;
@@ -60,6 +62,7 @@ struct Prefill {
   bool moe_at_bf16 = false;  // DSGB10_PF_MOE_AT_BF16=1: bf16 L2-resident strip (half L2 footprint!)
   bool moe_bf16rs = false;   // DSGB10_PF_MOE_BF16RS=1: bf16 wire in moe_strip_rs / moe_combine_rs
   bool moe_fp4 = false;      // DSGB10_PF_MOE_FP4=1: 488-TFLOPS MXFP4xMXFP4 MoE prefill + half-size MXFP4 agF
+  int dense_fp4 = 0;         // DSGB10_PF_DENSE_FP4: 1=wqb, 4=wob (488T MXFP4 prefill dense, L=2..19)
   bool prof = false;         // DSGB10_PF_PROF=1: per-stage ms breakdown on rank 0
   enum ProfStage {
     kPrWqa, kPrAgAttn, kPrQproj, kPrKv, kPrIdx, kPrAttn, kPrWoa, kPrWob, kPrAttnBnd,

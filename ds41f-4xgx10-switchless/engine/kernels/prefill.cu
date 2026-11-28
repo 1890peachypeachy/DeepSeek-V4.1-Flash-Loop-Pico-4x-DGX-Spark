@@ -194,7 +194,7 @@ void set_smem(K kernel, size_t bytes) {
 // FP8 x FP8 GEMM. CTA tile BM x BN, K in stages of 64 (one L1 block). Shared memory per stage: A
 // [BM][64] and B [BN][64], 16-byte chunk c of row r stored at chunk c ^ ((r >> 1) & 3), which keeps
 // both the cp.async writes and the ldmatrix reads free of bank conflicts.
-enum { kEpiBf16 = 0, kEpiSwiglu = 1, kEpiActQuant = 2 };
+enum { kEpiBf16 = 0, kEpiSwiglu = 1, kEpiActQuant = 2, kEpiActQuantFp4 = 3 };
 
 struct GemmArgs {
   const uint8_t *xq, *xs;  // e4m3 [M][K], ue8m0 [M][K/32]
@@ -378,6 +378,30 @@ __global__ void __launch_bounds__(BM / WM * (BN / WN) * 32) k_gemm_fp8(GemmArgs 
         if ((lane & 3) == 0) a.hs[(size_t)row * (a.n_inter / 32) + n_base / 32 + jb] = (uint8_t)e;
       }
     }
+  } else if constexpr (EPI == kEpiActQuantFp4) {
+    constexpr int NB = BN / 32;
+    static_assert((BM * NB) % (NTH / 4) == 0, "act_quant_fp4 epilogue passes");
+    const int sub = lane & 3;
+    for (int u0 = 0; u0 < BM * NB; u0 += NTH / 4) {
+      const int u = u0 + tid / 4, r = u / NB, jb = u % NB, row = m0 + r, c = 32 * jb + 8 * sub;
+      float v[8];
+      bf16x8(*reinterpret_cast<const uint4*>(&sC[r * LDC + c]), v);
+      float amax = fmaxf(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))),
+                         fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+      const uint32_t ex = act_scale_byte_fp4(amax);
+      const float inv = __uint_as_float((254u - ex) << 23);
+      const uint32_t b0 = e2m1x2_pack(v[0] * inv, v[1] * inv);
+      const uint32_t b1 = e2m1x2_pack(v[2] * inv, v[3] * inv);
+      const uint32_t b2 = e2m1x2_pack(v[4] * inv, v[5] * inv);
+      const uint32_t b3 = e2m1x2_pack(v[6] * inv, v[7] * inv);
+      if (row < M) {
+        *reinterpret_cast<uint32_t*>(a.hq + (size_t)row * (a.n_inter / 2) + (n_base / 2) + 16 * jb + 4 * sub) =
+            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        if (sub == 0) a.hs[(size_t)row * (a.n_inter / 32) + n_base / 32 + jb] = (uint8_t)ex;
+      }
+    }
   } else {
     constexpr int NB = BN / 64;  // 32-wide blocks of h per row; 8 blocks per warp and pass
     static_assert((BM * NB) % (NTH / 4) == 0, "epilogue passes");
@@ -409,7 +433,7 @@ void launch_gemm_fp8(const GemmArgs& a_in, int ntiles, cudaStream_t st) {
   // When weight matrix exceeds half of L2 (e.g. DP wq_b 42 MB, wo_b 42 MB) and N > M, sweep M-tiles
   // first so each N-tile's weights are read from DRAM once across all M rows instead of M/BM times.
   const size_t w_bytes = (size_t)ntiles * BN * a.K;
-  a.swap_xy = (EPI == kEpiBf16 || EPI == kEpiActQuant) && (w_bytes > (12ull << 20)) && (ntiles * BN > a.M);
+  a.swap_xy = (EPI == kEpiBf16 || EPI == kEpiActQuant || EPI == kEpiActQuantFp4) && (w_bytes > (12ull << 20)) && (ntiles * BN > a.M);
   const dim3 grid = a.swap_xy ? dim3(mtiles, ntiles) : dim3(ntiles, mtiles);
   launch_pdl(k_gemm_fp8<BM, BN, WM, WN, STAGES, EPI>, grid, dim3(NTH), smem, st, true, a);
 }
@@ -1703,9 +1727,11 @@ __global__ void __launch_bounds__(256) k_moe_combine_rs(comm::DevChannel ch, Com
 __device__ __forceinline__ void red_add_f32x2(float* p, float v0, float v1) {
   asm volatile("red.global.add.v2.f32 [%0], {%1, %2};" ::"l"(p), "f"(v0), "f"(v1) : "memory");
 }
-__device__ __forceinline__ void red_add_bf16x2(__nv_bfloat16* p, float v0, float v1) {
-  const uint32_t pk = pack_bf16x2(v0, v1);
+__device__ __forceinline__ void red_add_bf16x2_raw(__nv_bfloat16* p, uint32_t pk) {
   asm volatile("red.global.add.noftz.bf16x2 [%0], %1;" ::"l"(p), "r"(pk) : "memory");
+}
+__device__ __forceinline__ void red_add_bf16x2(__nv_bfloat16* p, float v0, float v1) {
+  red_add_bf16x2_raw(p, pack_bf16x2(v0, v1));
 }
 
 // Direct L2-resident atomic-strip down kernel: accumulates routed expert outputs straight into
@@ -1854,7 +1880,8 @@ __global__ void __launch_bounds__(128) k_moe_down_g_at(MoePArgs a, void* __restr
 // Stride 304 = 288 + 16 B (76 banks = 12 mod 32) gives 0 shared-memory bank conflicts and halves SMEM (20.9 KB).
 constexpr int kInterP4 = kInterP / 2;
 constexpr int kDownAtFp4Ld = kInterP4 + 16;  // 304 bytes
-constexpr int kDownAtFp4Smem = kTileRows * kDownAtFp4Ld + kTileRows * kKB2P + kTileRows * 4;
+constexpr int kDownAtFp4Ldo = 128 + 8;
+constexpr int kDownAtFp4Smem = kTileRows * kDownAtFp4Ld + kTileRows * kKB2P + kTileRows * 4 + 32 * kDownAtFp4Ldo * 2;
 
 template <int D, bool H, bool CS, bool kBf16Strip>
 __global__ void __launch_bounds__(128) k_moe_down_g_at_fp4(MoePArgs a, void* __restrict__ y_strip_v, int strip_cols) {
@@ -1958,31 +1985,43 @@ __global__ void __launch_bounds__(128) k_moe_down_g_at_fp4(MoePArgs a, void* __r
       }
       if (b + (p + D) / NS < nb) load(j, b + (p + D) / NS, (p + D) % NS);
     }
-    const int c_off = (cb1 - a.cb0 + b) * 128 + 32 * warp + 2 * t;
+    if constexpr (kBf16Strip) {
+      __nv_bfloat16* sO = reinterpret_cast<__nv_bfloat16*>(dsm + kTileRows * LDA + kTileRows * kKB2P + kTileRows * 4);
+      const int c_base = (cb1 - a.cb0 + b) * 128;
 #pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-      if (mi >= mt) break;
-      const int r0 = mi * 16 + g, r1 = r0 + 8;
-      if (r0 < rows) {
-        const size_t idx0 = (size_t)sTok[r0] * strip_cols + c_off;
-        if constexpr (kBf16Strip) {
-          __nv_bfloat16* p0 = static_cast<__nv_bfloat16*>(y_strip_v) + idx0;
+      for (int hf = 0; hf < 2; ++hf) {
+        if (32 * hf >= rows) break;
+        __syncthreads();
 #pragma unroll
-          for (int j = 0; j < 4; ++j) red_add_bf16x2(p0 + 8 * j, acc[mi][j][0], acc[mi][j][1]);
-        } else {
-          float* p0 = static_cast<float*>(y_strip_v) + idx0;
+        for (int mi = 2 * hf; mi < 2 * hf + 2; ++mi)
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const int r = mi * 16 - 32 * hf + g, c = 32 * warp + 8 * j + 2 * t;
+            *reinterpret_cast<uint32_t*>(&sO[r * kDownAtFp4Ldo + c]) = pack_bf16x2(acc[mi][j][0], acc[mi][j][1]);
+            *reinterpret_cast<uint32_t*>(&sO[(r + 8) * kDownAtFp4Ldo + c]) = pack_bf16x2(acc[mi][j][2], acc[mi][j][3]);
+          }
+        __syncthreads();
+        const int n = min(32, rows - 32 * hf);
+        for (int r = warp; r < n; r += 4) {
+          __nv_bfloat16* dst = static_cast<__nv_bfloat16*>(y_strip_v) + (size_t)sTok[32 * hf + r] * strip_cols + c_base;
+          const uint32_t* src32 = reinterpret_cast<const uint32_t*>(&sO[r * kDownAtFp4Ldo]);
+          red_add_bf16x2_raw(dst + 2 * lane, src32[lane]);
+          red_add_bf16x2_raw(dst + 64 + 2 * lane, src32[32 + lane]);
+        }
+      }
+    } else {
+      const int c_off = (cb1 - a.cb0 + b) * 128 + 32 * warp + 2 * t;
+#pragma unroll
+      for (int mi = 0; mi < 4; ++mi) {
+        if (mi >= mt) break;
+        const int r0 = mi * 16 + g, r1 = r0 + 8;
+        if (r0 < rows) {
+          float* p0 = static_cast<float*>(y_strip_v) + (size_t)sTok[r0] * strip_cols + c_off;
 #pragma unroll
           for (int j = 0; j < 4; ++j) red_add_f32x2(p0 + 8 * j, acc[mi][j][0], acc[mi][j][1]);
         }
-      }
-      if (r1 < rows) {
-        const size_t idx1 = (size_t)sTok[r1] * strip_cols + c_off;
-        if constexpr (kBf16Strip) {
-          __nv_bfloat16* p1 = static_cast<__nv_bfloat16*>(y_strip_v) + idx1;
-#pragma unroll
-          for (int j = 0; j < 4; ++j) red_add_bf16x2(p1 + 8 * j, acc[mi][j][2], acc[mi][j][3]);
-        } else {
-          float* p1 = static_cast<float*>(y_strip_v) + idx1;
+        if (r1 < rows) {
+          float* p1 = static_cast<float*>(y_strip_v) + (size_t)sTok[r1] * strip_cols + c_off;
 #pragma unroll
           for (int j = 0; j < 4; ++j) red_add_f32x2(p1 + 8 * j, acc[mi][j][2], acc[mi][j][3]);
         }
@@ -2282,7 +2321,7 @@ void gemm_bf16_rows_p(const __nv_bfloat16* x, int M, int K, const uint16_t* W0, 
 }
 
 void gemm_woa_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W, const uint8_t* S, int N, int K,
-                    int group_rows, uint8_t* q, uint8_t* qs, cudaStream_t st) {
+                    int group_rows, uint8_t* q, uint8_t* qs, cudaStream_t st, bool fp4_out) {
   if (M < 1 || K % 64 || N % 128 || group_rows % 128) die("gemm_woa_fp8_p: M=%d N=%d K=%d", M, N, K);
   GemmArgs a{};
   a.xq = xq; a.xs = xs; a.M = M; a.K = K; a.nseg = 1;
@@ -2291,7 +2330,8 @@ void gemm_woa_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* 
   a.hq = q; a.hs = qs; a.n_inter = N;
   a.ldx = K * (N / group_rows);
   a.group_rows = group_rows;
-  launch_gemm_fp8<128, 128, 64, 64, 3, kEpiActQuant>(a, N / 128, st);
+  if (fp4_out) launch_gemm_fp8<128, 128, 64, 64, 3, kEpiActQuantFp4>(a, N / 128, st);
+  else launch_gemm_fp8<128, 128, 64, 64, 3, kEpiActQuant>(a, N / 128, st);
 }
 
 void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
