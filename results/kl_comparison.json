@@ -1,17 +1,17 @@
 {
   "n_prompts": 12,
   "lossless_tokens": 2292,
-  "wave3_tokens": 2277,
+  "wave3_tokens": 2292,
   "lossless_mean_nll": 0.11188,
-  "wave3_mean_nll": 0.49596,
+  "wave3_mean_nll": 0.48916,
   "lossless_perplexity": 1.1184,
-  "wave3_perplexity": 1.6421,
-  "perplexity_delta": 0.5237,
-  "perplexity_rel_pct": 46.83,
-  "matched_prefix_kl_nats": 0.24551,
-  "matched_prefix_tokens": 113,
-  "prefill_first_tok_kl_nats": 0.04668,
-  "exact_prefix_match_mean_tok": 8.4,
+  "wave3_perplexity": 1.631,
+  "perplexity_delta": 0.5126,
+  "perplexity_rel_pct": 45.83,
+  "matched_prefix_kl_nats": 0.18002,
+  "matched_prefix_tokens": 101,
+  "prefill_first_tok_kl_nats": 0.0241,
+  "exact_prefix_match_mean_tok": 7.4,
   "exact_prefix_match_per_prompt": [
     3,
     9,
@@ -20,11 +20,11 @@
     6,
     7,
     6,
-    13,
-    4,
+    8,
+    3,
     13,
     9,
-    28
+    22
   ],
-  "position_token_agree_pct": 7.38
+  "position_token_agree_pct": 5.45
 }

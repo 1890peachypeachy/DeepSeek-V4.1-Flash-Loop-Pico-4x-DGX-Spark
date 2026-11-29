@@ -60,10 +60,8 @@ ARGS=(
   "--setenv" "DSGB10_REUSE_EXACT=1" "--setenv" "DSGB10_HEADG=2"
   "--setenv" "DSGB10_GSAMPLE=1" "--setenv" "DSGB10_GCOUPLE=0.8"
   "--setenv" "DSGB10_GATE_SEP=1"
-  "--setenv" "DSGB10_COPY=1" "--setenv" "DSGB10_COPY_LOG=1" "--setenv" "DSGB10_COPY_ENTER=32"
-  "--setenv" "DSGB10_COPY_SHARED=0" "--setenv" "DSGB10_COPY_ROWS=64"
-  "--setenv" "DSGB10_NORM_EXACT=1" "--setenv" "DSGB10_WIDE_EXACT=95" "--setenv" "DSGB10_WIDE_EXACT_MT=2"
-  "--setenv" "DSGB10_EXACT_SOLO=136" "--setenv" "DSGB10_COPY_SW=1" "--setenv" "DSGB10_COPY_DELTA=1"
+  "--setenv" "DSGB10_DRAFT_FP4=1"
+  "--setenv" "DSGB10_COPY=0"
   "--setenv" "DSGB10_END_EARLY=1"
 )
 
@@ -84,6 +82,7 @@ case "$PROFILE" in
       "--setenv" "DSGB10_CF_MLP=$CF_MLP_FILE"
       "--setenv" "DSGB10_PF_ATTN32=3"
       "--setenv" "DSGB10_PF_WOA_FP8=1"
+      "--setenv" "DSGB10_PF_DENSE_FP4=4"
       "--setenv" "DSGB10_PF_MOE_FP4=1"
       "--setenv" "DSGB10_PF_MHC_PARTS=1"
       "--setenv" "DSGB10_PF_MOE_AT=10"
@@ -91,6 +90,7 @@ case "$PROFILE" in
       "--setenv" "DSGB10_PF_MOE_BF16RS=1"
       "--setenv" "DSGB10_DEC_FP4=15"
       "--setenv" "DSGB10_DEC_FP4_SKIP=2"
+      "--setenv" "DSGB10_DEC_GATE=1"
       "--setenv" "DSGB10_DRAFT_DYN=3"
       "--setenv" "DSGB10_RELAX_P=0.005"
       "--setenv" "DSGB10_RELAX_THRESH=0.05"
