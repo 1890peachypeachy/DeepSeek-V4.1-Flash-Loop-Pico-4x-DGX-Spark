@@ -289,6 +289,16 @@ void connect_link(Link& L, const char* devname, int gid_index) {
   at.ah_attr.grh.sgid_index = gid_index;
   at.ah_attr.grh.hop_limit = 1;
   at.ah_attr.port_num = 1;
+  {
+    static const int tc = [] {
+      const char* e = std::getenv("DSGB10_RING_TC");
+      return (e && *e) ? (std::atoi(e) & 0xff) : 0;
+    }();
+    if (tc) {
+      at.ah_attr.grh.traffic_class = static_cast<uint8_t>(tc);
+      at.ah_attr.sl = static_cast<uint8_t>(tc >> 5);
+    }
+  }
   if (ibv_modify_qp(L.qp, &at,
                     IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
                         IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER))
@@ -545,6 +555,11 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     else I.loopback_loop();
   });
   barrier();
+  if (I.rank == 0) {
+    const char* te = std::getenv("DSGB10_RING_TC");
+    const int tc = (te && *te) ? (std::atoi(te) & 0xff) : 0;
+    if (tc) std::fprintf(stderr, "comm: RoCE traffic_class=%d (dscp=%d, sl=%d)\n", tc, tc >> 2, tc >> 5);
+  }
   if (o.verbose || I.direct)
     std::fprintf(stderr, "comm: rank %d (%s) up, region %zu bytes, cap %zu, mtu %d%s\n", I.rank,
                  I.F ? I.F->rank[I.rank].name.c_str() : "loop", I.region.size, I.L.cap,

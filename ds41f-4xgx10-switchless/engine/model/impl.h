@@ -18,6 +18,7 @@
 #include "comm/collectives.h"
 #include "common/check.h"
 #include "kernels/dsk.h"
+#include "model/loop.h"
 #include "model/model.h"
 #include "model/ops.h"
 
@@ -139,9 +140,14 @@ struct Model::Impl {
   // state: Options::slots session slots side by side, slot s at slot 0's pointers + s strides. ring_kv,
   // ring_sc and kvs are the current slot's (use_slot), which the eager paths act on; a step reaches each
   // row's slot through slot 0's (ring_kv0, ring_sc0, kvs0) and the step's slot table (step_win and the others)
-  uint8_t *ring_kv[kLayers], *ring_sc[kLayers];
+  int num_rings = kLayers;
+  detail::LoopState loop_s;
+  int ring_idx(int L, int pass) const {
+    return (pass > 0 && L >= kCoreStart && L < kCoreEnd) ? (kLayers + (pass - 1) * kCoreLen + (L - kCoreStart)) : L;
+  }
+  uint8_t *ring_kv[kMaxRings], *ring_sc[kMaxRings];
   detail::KvSrc kvs[kKvSlots];
-  uint8_t *ring_kv0[kLayers], *ring_sc0[kLayers];
+  uint8_t *ring_kv0[kMaxRings], *ring_sc0[kMaxRings];
   detail::KvSrc kvs0[kKvSlots];
   int nslots = 1, cur_slot = 0;  // logical slots (the server's), the current one
   int nunits = 1, cur_unit = 0;  // physical units (config.h kUnitMul): what slot tables and strides index
@@ -311,9 +317,9 @@ struct Model::Impl {
                    int pad_to = 0);
   void engram_apply(int L, int R);
   void project(const bf16* stream, int L, int h, int R);
-  void attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink* sink, int pos0);
+  void attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink* sink, int pos0, int pass = 0);
   void indexer(int L, int R, int ctx);
-  void ffn(int L, int R, bool dumps, Sink* sink, int pos0);
+  void ffn(int L, int R, bool dumps, Sink* sink, int pos0, int pass = 0);
   void l2pf(int w, int L, int R);  // Options::l2pf: window w's prefetch of layer L's weights, on sc
   // The step's device work, from the StepIn ring onwards: eager (flags: dumps, injection, logits) or captured.
   void forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
@@ -347,11 +353,13 @@ struct Model::Impl {
   void index_p(int L, int a, int M);
   // win_lo >= 0: CED's decoder replay (the window starts at win_lo with nothing before it; layer 20's
   // compressor ran in the encoder chunks)
-  void attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1);
-  void ffn_p(int L, int M);
+  void attention_p(int L, int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps, int win_lo = -1, int pass = 0);
+  void ffn_p(int L, int M, int pass = 0);
   void wave_probe(int L, int a, int M);
-  // positions [p0, p1) between layer L's ring and the linear window buffer that starts at position base
-  void ring_copy(int L, int p0, int p1, int base, bool to_lin);
+  // positions [p0, p1) between layer ring_L and the linear window buffer that starts at position base
+  void ring_copy(int ridx, int p0, int p1, int base, bool to_lin);
+  void run_decoder_layers_p(int a, int M, const std::vector<std::pair<int, uint8_t*>>& snaps,
+                            const std::vector<int>& snap_pos, int win_lo, int L_start, bool enable_feat);
   uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced);
   // CED (docs/ced.md): layer 20's compressor for an encoder chunk's rows; keeping the chunk's last
   // positions' layer-20 input; the decoder replay of [P - 128, P)

@@ -54,6 +54,24 @@ This repository combines and builds directly on several open-source projects and
 - **4-Spark DSpark Self-Distillation & Gate Recalibration (`training/`, `cfmlp_wave3.bin`):** Parallel FP8-STE input-bridge drafter distillation pipeline and Wave-3 confidence MLP (`Val BCE 0.592 → 0.371`).
 - **5-Section 0K–1M Benchmark Suite (`bench/`, `results/`):** End-to-end speed/goodput, 0K–1M prefill/decode, Thinking ON/OFF, RULER 16K–256K, exact GPU LM-head KL/perplexity, JSON/tool adherence, and 8K+ degeneration verification.
 
+## Looped Reasoning Adapter & Upstream Looped-Depth Lineage
+
+### Jason Titus (`@jasontitus`) — `dsv41-loop-eval` & `mlx-stq-trainer`
+- Repositories: https://github.com/jasontitus/dsv41-loop-eval · https://github.com/jasontitus/mlx-stq-trainer
+- Trained and released the **`R5-A@300`** recurrent-depth loop adapter (`WorkspaceEntry` on layers 24–35, per-pass SWA KV isolation, 8 stem LoRA targets across layers 24–39, and `LoopCD-Hidden`), the reference PyTorch/vLLM implementation (`dsv41_loop/math_ops.py`), and the LiveCodeBench v6 / `qbench` / `halluc_eval` benchmark suite.
+- **Looped-Reasoning & Trainer Lineage (credited upstream by `jasontitus`):**
+  - **LoopCD** ([arXiv:2610.02185](https://arxiv.org/abs/2610.02185)) — contrastive hidden-state decoding across recurrent depth passes.
+  - **`UnstableLlama/exl3-qlora`** (https://github.com/UnstableLlama/exl3-qlora) & **Turboderp's `ExLlamaV3`** (https://github.com/turboderp-org/exllamav3).
+  - **`beamivalice/sushi`** (https://github.com/beamivalice/sushi, PR #280) and **`beamster`** (STQ packs).
+
+## Native Loop Port, Sampler Fix & Switched 200G RoCEv2 Contributions (This Fork)
+
+### `@1890peachypeachy` — [`1890peachypeachy/DeepSeek-V4.1-Flash-Loop-Pico-4x-DGX-Spark`](https://github.com/1890peachypeachy/DeepSeek-V4.1-Flash-Loop-Pico-4x-DGX-Spark)
+- Forked directly from `bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark` (`79577e6`) with full upstream MIT git history preserved.
+- **Float32 Gumbel `+INF` Sampler Fix (`sample.cu`, `dspark.cu`):** Fixed `((float)(h >> 40) + 0.5f) * (1.0f / 16777216.0f)` rounding to `1.0f` (`-log(1-u) = +INF`, driving `0/4` LCB `smoke4`) by switching to 23-bit mantissa bucketing (`h >> 41 / 8388608.0f`, strictly `< 1.0f` in float32), lifting lossless Pico `smoke4` from `0/4` to `3/4` with 0 garbage tokens.
+- **Native C++/CUDA `R5-A@300` Recurrent-Depth Port (`loop.h`, `loop.cu`, `model.cu`, `prefill.cu`, `state.cu`, `moe.cu`, `tools/pack_loop_adapter.py`):** Full CUDA-graph-safe FP32 kernels for `WorkspaceEntry`, `LoopCD-Hidden`, all 8 TP-sharded stem LoRA projections on layers 24–39, 52-ring per-pass SWA KV cache isolation + session snapshot spill/restore, and `moe.cu` shared-expert epilogue `has_sh` guards — achieving **`74.6 tok/s` C1** (`7.1×` vLLM eager), **`172.5 tok/s` C4**, and **`4/4` (`100%`) LiveCodeBench v6 `smoke4` in `8.0 min`** (`5.2×` faster than vLLM).
+- **Switched 200G RoCEv2 Lossless PFC QoS (`ring.cpp`):** Added `DSGB10_RING_TC` (`traffic_class` + `sl`) so RoCEv2 QPs run on DSCP 26 / Priority 3 (`DSGB10_RING_TC=106`) instead of lossy Priority 0, eliminating `rx_prio0_buf_discard`, `out_of_sequence`, and `packet_seq_err` on switched ConnectX-7 fabrics.
+
 ## Licenses
 
 - All upstream `dsgx10` / `pico-dgx-ds4` code and all `spark-max` engine additions, recipe scripts, networking tools, training scripts, and docs in this repository are **MIT licensed** ([LICENSE](LICENSE)).

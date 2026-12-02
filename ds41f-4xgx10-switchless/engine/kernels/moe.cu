@@ -369,8 +369,10 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
   };
 
   int task = blockIdx.x;
-  const bool sh4 = a.w.sh_w1_4 != nullptr;
-  bool pre = task < kJB && !sh4;  // the first task is the shared expert's: its weights need nothing upstream
+  const bool has_sh = a.w.sh_w1 != nullptr;
+  const int sh_jb = has_sh ? kJB : 0;
+  const bool sh4 = has_sh && a.w.sh_w1_4 != nullptr;
+  bool pre = has_sh && task < kJB && !sh4;  // the first task is the shared expert's: its weights need nothing upstream
   if (pre) {
     setup8(task);
     load8(c8a, s8a, p0);
@@ -380,7 +382,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
   if (a.logits && a.idx_out && blockIdx.x == 0 && threadIdx.x < M * kTopK)
     a.idx_out[threadIdx.x] = U.sel_id[threadIdx.x], a.wts_out[threadIdx.x] = U.sel_w[threadIdx.x];
   pdl_launch_dependents();
-  const int ntask = kJB * (1 + U.n);
+  const int ntask = sh_jb + kJB * U.n;
 
   // The first wave is static (CTA b: task b, so the shared expert's tasks can load before the wait);
   // then each CTA claims the next task in order when it starts one, so a CTA that starts late (its SM
@@ -397,8 +399,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK) k_moe_up(Params a) {
 #pragma unroll
         for (int m = 0; m < kMaxRows; ++m) acc[i][h][m] = 0.f;
       }
-    const bool sh = task < kJB;
-    const int u = sh ? 0 : task / kJB - 1, jb = task % kJB;
+    const bool sh = has_sh && task < kJB;
+    const int u = sh ? 0 : (task - sh_jb) / kJB, jb = task % kJB;
     if (sh && !sh4) {
       if (!pre) {
         setup8(jb);
@@ -699,7 +701,9 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
   };
 
   int task = blockIdx.x;
-  bool pre = task < kJB;  // the first task is the shared expert's: its weights need nothing upstream
+  const bool has_sh = a.w.sh_w1 != nullptr;
+  const int sh_jb = has_sh ? kJB : 0;
+  bool pre = has_sh && task < kJB;  // the first task is the shared expert's: its weights need nothing upstream
   if (pre) {
     setup8(task);
     load8(c8a, s8a, p0);
@@ -709,7 +713,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
   if (a.logits && a.idx_out && blockIdx.x == 0 && threadIdx.x < M * kTopK)
     a.idx_out[threadIdx.x] = U.sel_id[threadIdx.x], a.wts_out[threadIdx.x] = U.sel_w[threadIdx.x];
   pdl_launch_dependents();
-  const int ntask = kJB * (1 + U.n);
+  const int ntask = sh_jb + kJB * U.n;
 
   __shared__ int s_next[2];  // k_moe_up's schedule
 #pragma unroll 1
@@ -719,8 +723,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
     for (int i = 0; i < NT; ++i)
 #pragma unroll
       for (int h = 0; h < 2; ++h) c[i][h][0] = c[i][h][1] = c[i][h][2] = c[i][h][3] = 0.f;
-    const bool sh = task < kJB;
-    const int u = sh ? 0 : task / kJB - 1, jb = task % kJB;
+    const bool sh = has_sh && task < kJB;
+    const int u = sh ? 0 : (task - sh_jb) / kJB, jb = task % kJB;
     if (sh) {
       if (!pre) {
         setup8(jb);
@@ -898,8 +902,9 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
   const bool live = g < M, odd = lane & 1, lo = t < 2;
   const int tile0 = blockIdx.x * R;
   build_union(U, a, M);  // the router (gate) finished before moe_up let this grid start
-  const bool sh4 = a.w.sh_w2_4 != nullptr;
-  const int nr = U.n * R, nunits = nr + (sh4 ? R : 2 * R);
+  const bool has_sh = a.w.sh_w2 != nullptr;
+  const bool sh4 = has_sh && a.w.sh_w2_4 != nullptr;
+  const int nr = U.n * R, nunits = nr + (has_sh ? (sh4 ? R : 2 * R) : 0);
 
   __shared__ uint32_t sfl[CS ? (kLowRows * kTopK + 1) * R : 1];
   if constexpr (CS) {
@@ -1083,7 +1088,7 @@ __global__ void __launch_bounds__(32 * W) k_moe_down(Params a) {
     float v = 0.f;
     for (int u = 0; u < U.n; ++u)
       if (U.rows[u] >> m & 1) v += __bfloat162float(outs[((size_t)u * M + m) * (16 * R) + r]);
-    v += __bfloat162float(outs[((size_t)U.n * M + m) * (16 * R) + r]);
+    if (has_sh) v += __bfloat162float(outs[((size_t)U.n * M + m) * (16 * R) + r]);
     a.y[(size_t)m * kDim + 16 * tile0 + r] = v;
   }
 }
@@ -1104,7 +1109,8 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
   const bool live = g < M, live2 = g + 8 < M, odd = lane & 1, lo = t < 2, slive = odd ? live2 : live;
   const int tile0 = blockIdx.x * R;
   build_union(U, a, M);  // the router (gate) finished before moe_up let this grid start
-  const int nr = U.n * R, nunits = nr + 2 * R, nround = (nunits + W - 1) / W;
+  const bool has_sh = a.w.sh_w2 != nullptr;
+  const int nr = U.n * R, nunits = nr + (has_sh ? 2 * R : 0), nround = (nunits + W - 1) / W;
   __shared__ uint32_t sfl[CS ? RB * kTopK * R : 1];  // CS: k_moe_down's flags
   if constexpr (CS) {
 #pragma unroll 1
@@ -1241,8 +1247,10 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
         if (q >= nr) break;
         if (U.rows[q / R] >> m & 1) x += __bfloat162float(ob[jj][m][c16]);
       }
-      const int js = nr + 2 * tile + (c16 >> 3) - k * W;
-      if (js >= 0 && js < W) x += __bfloat162float(ob[js][m][c16]);
+      if (has_sh) {
+        const int js = nr + 2 * tile + (c16 >> 3) - k * W;
+        if (js >= 0 && js < W) x += __bfloat162float(ob[js][m][c16]);
+      }
       v[j] = x;
     }
   };
@@ -1376,11 +1384,13 @@ __global__ void __launch_bounds__(256, 1) k_moe_up_rg(Params a) {
   pdl_wait();
   build_union_w(U, a, M);
   pdl_launch_dependents();
-  const int ntask = kJB * (1 + U.n);
+  const bool has_sh = a.w.sh_w1 != nullptr;
+  const int sh_jb = has_sh ? kJB : 0;
+  const int ntask = sh_jb + kJB * U.n;
 #pragma unroll 1
   for (int task = blockIdx.x; task < ntask; task += (int)gridDim.x) {
-    const bool sh = task < kJB;
-    const int u = sh ? 0 : task / kJB - 1, jb = task % kJB;
+    const bool sh = has_sh && task < kJB;
+    const int u = sh ? 0 : (task - sh_jb) / kJB, jb = task % kJB;
     const int o0 = sh ? 0 : U.off[u], cnt = sh ? M : U.off[u + 1] - o0;
 #pragma unroll 1
     for (int s0 = 0; s0 < cnt; s0 += GQ * RB) {
@@ -1604,7 +1614,8 @@ __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
   const bool odd = lane & 1, lo = t < 2;
   const int tile0 = blockIdx.x * R;
   build_union_w(U, a, M);  // the router finished before moe_up let this grid start
-  const int nr = U.n * R, nunits = nr + 2 * R, nround = (nunits + W - 1) / W;
+  const bool has_sh = a.w.sh_w2 != nullptr;
+  const int nr = U.n * R, nunits = nr + (has_sh ? 2 * R : 0), nround = (nunits + W - 1) / W;
   __shared__ uint32_t sfl[CS ? kWPicks * R : 1];  // CS: the routed units' raw flags
   if constexpr (CS) {
 #pragma unroll 1
@@ -1733,8 +1744,10 @@ __global__ void __launch_bounds__(256, 1) k_moe_down_rg(Params a) {
         const int uu = q / R;
         if (m < 32 ? (U.rlo[uu] >> m & 1u) : (U.rhi[uu] >> (m - 32) & 1u)) x += __bfloat162float(ob[jj][m][c16]);
       }
-      const int js = nr + 2 * tile + (c16 >> 3) - k * W;
-      if (js >= 0 && js < W) x += __bfloat162float(ob[js][m][c16]);
+      if (has_sh) {
+        const int js = nr + 2 * tile + (c16 >> 3) - k * W;
+        if (js >= 0 && js < W) x += __bfloat162float(ob[js][m][c16]);
+      }
       v[j] = x;
     }
   };

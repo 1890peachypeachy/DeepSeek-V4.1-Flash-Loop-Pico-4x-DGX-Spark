@@ -7,6 +7,9 @@ namespace model {
 
 constexpr int kRanks = 4;
 constexpr int kLayers = 40;
+constexpr int kCoreStart = 24, kCoreEnd = 36, kCoreLen = kCoreEnd - kCoreStart;
+constexpr int kMaxLoopPasses = 3;
+constexpr int kMaxRings = kLayers + (kMaxLoopPasses - 1) * kCoreLen;
 constexpr int kDim = 5120;
 constexpr int kHc = 4;                      // residual copies (mHC)
 constexpr int kHcDim = kHc * kDim;          // 20480

@@ -40,8 +40,12 @@ size_t page_off(int k, int a) {
 }
 
 // A window snapshot's block and an end snapshot's: the draft module's windows follow the layers' rows
-size_t snap_bytes(bool spec) { return kSnapBytes + (spec ? kSpecSnapBytes : 0); }
-size_t end_bytes(bool spec) { return kEndBytes + (spec ? kSpecEndBytes : 0); }
+size_t snap_bytes_n(int nrings, bool spec) { return snap_bytes_rings(nrings) + (spec ? kSpecSnapBytes : 0); }
+size_t end_bytes_n(int nrings, bool spec) {
+  return (size_t)nrings * kRingBytes + kKvSlots * kCarryBytes + (spec ? kSpecEndBytes : 0);
+}
+size_t snap_bytes(bool spec) { return snap_bytes_n(kLayers, spec); }
+size_t end_bytes(bool spec) { return end_bytes_n(kLayers, spec); }
 
 // A block's checksum for the disk tier's round trip: every 8-byte word mixed with its index, summed.
 // kSumCtas CTAs each sum a stride of it; the last one to finish adds their partial sums in order and
@@ -193,7 +197,7 @@ uint64_t Model::Impl::state_kept_check(const std::string& base, uint64_t run_id,
   if (hd.run_id != run_id) return bad("of another engine binary, weights or options");
   if (hd.rank != rank) return bad("of another rank");
   if (age > max_age_s || age < -600) return bad("written " + std::to_string((long long)age) + " s ago");
-  if (hd.page_bytes != kPageBytes || hd.snap_bytes != snap_bytes(sp) || hd.end_bytes != end_bytes(sp))
+  if (hd.page_bytes != kPageBytes || hd.snap_bytes != snap_bytes_n(num_rings, sp) || hd.end_bytes != end_bytes_n(num_rings, sp))
     return bad("of another layout");
   if (!hd.gen || hd.body_bytes != f.size() - sizeof hd || keepfile::fnv(f.data() + sizeof hd, hd.body_bytes) != hd.body_hash)
     return bad("incomplete or damaged");
@@ -227,12 +231,12 @@ uint64_t Model::Impl::state_kept_check(const std::string& base, uint64_t run_id,
       const size_t off = r.get<uint64_t>();
       const uint64_t sum = r.get<uint64_t>();
       if (pos < kSnapRows || pos > opt.max_ctx || !k.snaps.emplace(pos, std::make_pair(off, sum)).second ||
-          !block(off, snap_bytes(sp)))
+          !block(off, snap_bytes_n(num_rings, sp)))
         return bad("a bad snapshot record");
     }
     if (he) {
       k.dend = r.get<uint64_t>(), k.dend_sum = r.get<uint64_t>();
-      if (!block(k.dend, end_bytes(sp))) return bad("a block outside the file");
+      if (!block(k.dend, end_bytes_n(num_rings, sp))) return bad("a block outside the file");
     }
     s.kept.push_back(std::move(k));
   }
@@ -276,8 +280,8 @@ void Model::Impl::state_disk(const std::string& base, size_t bytes, size_t stagi
       ss.disk = ss.kept = true;
       ss.saved = k.saved, ss.end_pos = k.end_pos, ss.used = k.used;
       for (const auto& [off, sum] : k.pages) take(off, kPageBytes, sum), ss.dpages.push_back(off);
-      for (const auto& [pos, os] : k.snaps) take(os.first, snap_bytes(sp), os.second), ss.dsnaps.emplace(pos, os.first);
-      if (k.dend != Pool::kNone) take(k.dend, end_bytes(sp), k.dend_sum), ss.dend = k.dend;
+      for (const auto& [pos, os] : k.snaps) take(os.first, snap_bytes_n(num_rings, sp), os.second), ss.dsnaps.emplace(pos, os.first);
+      if (k.dend != Pool::kNone) take(k.dend, end_bytes_n(num_rings, sp), k.dend_sum), ss.dend = k.dend;
       s.clock = std::max(s.clock, k.used);
     }
     s.loaded_gen = s.kept_gen;
@@ -318,7 +322,7 @@ void Model::Impl::state_keep(uint64_t gen) {
   std::memcpy(hd.magic, kKeptMagic, sizeof kKeptMagic);
   hd.gen = gen, hd.run_id = s.run_id, hd.file_bytes = s.disk->size(), hd.written = (int64_t)std::time(nullptr);
   hd.rank = rank, hd.n_sess = n, hd.clock = s.clock;
-  hd.page_bytes = kPageBytes, hd.snap_bytes = snap_bytes(sp), hd.end_bytes = end_bytes(sp);
+  hd.page_bytes = kPageBytes, hd.snap_bytes = snap_bytes_n(num_rings, sp), hd.end_bytes = end_bytes_n(num_rings, sp);
   hd.body_bytes = f.size() - sizeof hd;
   hd.body_hash = keepfile::fnv(f.data() + sizeof hd, hd.body_bytes);
   std::memcpy(f.data(), &hd, sizeof hd);
@@ -375,10 +379,10 @@ uint8_t* Model::Impl::store_alloc(int h, size_t bytes) {
 namespace {
 
 // a spilled session's blocks, released from the file
-void disk_release(Store& s, Store::Sess& ss, bool spec) {
+void disk_release(Store& s, Store::Sess& ss, int nrings, bool spec) {
   for (const size_t o : ss.dpages) s.dpool.give_off(o, kPageBytes), s.dbytes -= Pool::round(kPageBytes);
-  for (const auto& sn : ss.dsnaps) s.dpool.give_off(sn.second, snap_bytes(spec)), s.dbytes -= Pool::round(snap_bytes(spec));
-  if (ss.dend != Pool::kNone) s.dpool.give_off(ss.dend, end_bytes(spec)), s.dbytes -= Pool::round(end_bytes(spec));
+  for (const auto& sn : ss.dsnaps) s.dpool.give_off(sn.second, snap_bytes_n(nrings, spec)), s.dbytes -= Pool::round(snap_bytes_n(nrings, spec));
+  if (ss.dend != Pool::kNone) s.dpool.give_off(ss.dend, end_bytes_n(nrings, spec)), s.dbytes -= Pool::round(end_bytes_n(nrings, spec));
   ss.dpages.clear();
   ss.dsnaps.clear();
   ss.dend = Pool::kNone;
@@ -425,8 +429,8 @@ void Model::Impl::state_spill(int h) {
   for (size_t i = 0; room && i < ss.pages.size(); ++i)
     room = (dp.emplace_back(disk_take(h, kPageBytes)), dp.back() != Pool::kNone);
   for (auto i = ss.snaps.begin(); room && i != ss.snaps.end(); ++i)
-    room = (ds[i->first] = disk_take(h, snap_bytes(sp))) != Pool::kNone;
-  if (room && ss.end) room = (de = disk_take(h, end_bytes(sp))) != Pool::kNone;
+    room = (ds[i->first] = disk_take(h, snap_bytes_n(num_rings, sp))) != Pool::kNone;
+  if (room && ss.end) room = (de = disk_take(h, end_bytes_n(num_rings, sp))) != Pool::kNone;
   if (!room) {
     if (s.disk) {
       if (!dp.empty() && dp.back() == Pool::kNone) dp.pop_back();
@@ -434,7 +438,7 @@ void Model::Impl::state_spill(int h) {
         i = i->second == Pool::kNone ? ds.erase(i) : std::next(i);
       Store::Sess tmp;
       tmp.dpages = dp, tmp.dsnaps = ds, tmp.dend = de;
-      disk_release(s, tmp, sp);
+      disk_release(s, tmp, num_rings, sp);
     }
     state_free(h);
     s.evicted.push_back(h);
@@ -443,19 +447,19 @@ void Model::Impl::state_spill(int h) {
   const size_t b0 = s.bytes;  // spilling only releases blocks
   s.disk->begin(st);  // the checksums of what goes out, then the copies (each timed: spill.cpp)
   for (size_t i = 0; i < ss.pages.size(); ++i) sum_block(ss.pages[i], kPageBytes, s.disk->sum(dp[i], false), st);
-  for (const auto& sn : ss.snaps) sum_block(sn.second, snap_bytes(sp), s.disk->sum(ds.at(sn.first), false), st);
-  if (ss.end) sum_block(ss.end, end_bytes(sp), s.disk->sum(de, false), st);
+  for (const auto& sn : ss.snaps) sum_block(sn.second, snap_bytes_n(num_rings, sp), s.disk->sum(ds.at(sn.first), false), st);
+  if (ss.end) sum_block(ss.end, end_bytes_n(num_rings, sp), s.disk->sum(de, false), st);
   for (size_t i = 0; i < ss.pages.size(); ++i) {
     ss.dseq = s.disk->write(ss.pages[i], kPageBytes, dp[i], st);
     store_release(ss.pages[i], kPageBytes);
   }
   for (const auto& sn : ss.snaps) {
-    ss.dseq = s.disk->write(sn.second, snap_bytes(sp), ds.at(sn.first), st);
-    store_release(sn.second, snap_bytes(sp));
+    ss.dseq = s.disk->write(sn.second, snap_bytes_n(num_rings, sp), ds.at(sn.first), st);
+    store_release(sn.second, snap_bytes_n(num_rings, sp));
   }
   if (ss.end) {
-    ss.dseq = s.disk->write(ss.end, end_bytes(sp), de, st);
-    store_release(ss.end, end_bytes(sp));
+    ss.dseq = s.disk->write(ss.end, end_bytes_n(num_rings, sp), de, st);
+    store_release(ss.end, end_bytes_n(num_rings, sp));
   }
   s.disk->flush(st);
   ss.pages.clear();
@@ -502,12 +506,12 @@ void Model::Impl::state_unspill(int h) {
   }
   ss.saved = std::min(ss.saved, (int)ss.pages.size() * kPagePos);
   if (ss.dend != Pool::kNone && ss.end_pos <= ss.saved)
-    if ((ss.end = store_alloc(h, end_bytes(sp)))) read(ss.end, end_bytes(sp), ss.dend);
+    if ((ss.end = store_alloc(h, end_bytes_n(num_rings, sp)))) read(ss.end, end_bytes_n(num_rings, sp), ss.dend);
   if (!ss.end) ss.end_pos = -1;
   for (auto i = ss.dsnaps.rbegin(); i != ss.dsnaps.rend(); ++i) {
-    uint8_t* b = store_alloc(h, snap_bytes(sp));
+    uint8_t* b = store_alloc(h, snap_bytes_n(num_rings, sp));
     if (!b) break;
-    read(b, snap_bytes(sp), i->second);
+    read(b, snap_bytes_n(num_rings, sp), i->second);
     ss.snaps.emplace(i->first, b);
   }
   s.pinned.pop_back();
@@ -522,7 +526,7 @@ void Model::Impl::state_unspill(int h) {
   // a kept session is not continued from a state that is not the one it left: the next start is clean
   if (bad && ss.kept) die("state: session %d, kept by an earlier run, came back different from the disk (rank %d)", h, rank);
   ss.kept = false;
-  disk_release(s, ss, sp);
+  disk_release(s, ss, num_rings, sp);
   ss.disk = false;
   if (rank == 0)
     std::printf("state: session %d back from disk: %.1f MiB in %.1f ms (%.2f GB/s; %.1f ms waiting for its writes; "
@@ -631,7 +635,7 @@ uint8_t* Model::Impl::state_snap_buf(int h, int pos) {
   Store::Sess& ss = use_blocks(*this, h);
   const auto it = ss.snaps.find(pos);
   if (it != ss.snaps.end()) return it->second;
-  uint8_t* b = store_alloc(h, snap_bytes(spec != nullptr));
+  uint8_t* b = store_alloc(h, snap_bytes_n(num_rings, spec != nullptr));
   if (b) ss.snaps.emplace(pos, b);
   return b;
 }
@@ -640,11 +644,11 @@ void Model::Impl::state_snap(int h, int pos) {
   if (pos < kSnapRows) die("state: snapshot at %d", pos);
   uint8_t* b = state_snap_buf(h, pos);
   if (!b) return;
-  for (int L = 0; L < kLayers; ++L) {
-    ring_rows(ring_kv[L], snap_kv(b, L), kHead, pos - kSnapRows, pos, true, st);
-    ring_rows(ring_sc[L], snap_sc(b, L), kHead / 32, pos - kSnapRows, pos, true, st);
+  for (int L = 0; L < num_rings; ++L) {
+    ring_rows(ring_kv[L], snap_kv_n(b, L), kHead, pos - kSnapRows, pos, true, st);
+    ring_rows(ring_sc[L], snap_sc_n(b, L, num_rings), kHead / 32, pos - kSnapRows, pos, true, st);
   }
-  if (spec) spec_windows(*spec, b + kSnapBytes, pos - kSnapRows, pos, true, st);
+  if (spec) spec_windows(*spec, b + snap_bytes_rings(num_rings), pos - kSnapRows, pos, true, st);
 }
 
 // The draft module's windows into the snapshot at pos, which the prefill took (none: not taken).
@@ -653,7 +657,8 @@ void Model::Impl::state_snap_spec(int h, int pos) {
   const auto it = s.sess.find(h);
   if (it == s.sess.end() || it->second.disk) return;
   const auto b = it->second.snaps.find(pos);
-  if (b != it->second.snaps.end()) spec_windows(*spec, b->second + kSnapBytes, pos - kSnapRows, pos, true, st);
+  if (b != it->second.snaps.end())
+    spec_windows(*spec, b->second + snap_bytes_rings(num_rings), pos - kSnapRows, pos, true, st);
 }
 
 void Model::Impl::state_restore(int h, int pos) {
@@ -661,23 +666,23 @@ void Model::Impl::state_restore(int h, int pos) {
   Store::Sess& ss = use_blocks(*this, h);
   if (!ss.snaps.count(pos)) die("state: session %d has no snapshot at %d", h, pos);
   uint8_t* b = ss.snaps.at(pos);
-  for (int L = 0; L < kLayers; ++L) {
-    ring_rows(ring_kv[L], snap_kv(b, L), kHead, pos - kSnapRows, pos, false, st);
-    ring_rows(ring_sc[L], snap_sc(b, L), kHead / 32, pos - kSnapRows, pos, false, st);
+  for (int L = 0; L < num_rings; ++L) {
+    ring_rows(ring_kv[L], snap_kv_n(b, L), kHead, pos - kSnapRows, pos, false, st);
+    ring_rows(ring_sc[L], snap_sc_n(b, L, num_rings), kHead / 32, pos - kSnapRows, pos, false, st);
   }
-  if (spec) spec_windows(*spec, b + kSnapBytes, pos - kSnapRows, pos, false, st);
+  if (spec) spec_windows(*spec, b + snap_bytes_rings(num_rings), pos - kSnapRows, pos, false, st);
 }
 
 void Model::Impl::state_snap_end(int h, int pos) {
   Store::Sess& ss = use_blocks(*this, h);
-  if (!ss.end) ss.end = store_alloc(h, end_bytes(spec != nullptr));
+  if (!ss.end) ss.end = store_alloc(h, end_bytes_n(num_rings, spec != nullptr));
   if (!ss.end) {
     ss.end_pos = -1;
     return;
   }
   ss.end_pos = pos;
   uint8_t* b = ss.end;
-  for (int L = 0; L < kLayers; ++L, b += kRingBytes) {
+  for (int L = 0; L < num_rings; ++L, b += kRingBytes) {
     CUDA_CHECK(cudaMemcpyAsync(b, ring_kv[L], (size_t)attn::kRing * kHead, cudaMemcpyDeviceToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(b + (size_t)attn::kRing * kHead, ring_sc[L], (size_t)attn::kRing * kHead / 32,
                                cudaMemcpyDeviceToDevice, st));
@@ -686,7 +691,7 @@ void Model::Impl::state_snap_end(int h, int pos) {
     CUDA_CHECK(cudaMemcpyAsync(b, kvs[k].carry_kv, kCarryBytes / 2, cudaMemcpyDeviceToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(b + kCarryBytes / 2, kvs[k].carry_sc, kCarryBytes / 2, cudaMemcpyDeviceToDevice, st));
   }
-  if (spec) spec_windows(*spec, ss.end + kEndBytes, -1, 0, true, st);
+  if (spec) spec_windows(*spec, ss.end + (size_t)num_rings * kRingBytes + kKvSlots * kCarryBytes, -1, 0, true, st);
 }
 
 void Model::Impl::state_restore_end(int h) {
@@ -694,7 +699,7 @@ void Model::Impl::state_restore_end(int h) {
   Store::Sess& ss = use_blocks(*this, h);
   if (!ss.end) die("state: session %d has no end snapshot", h);
   const uint8_t* b = ss.end;
-  for (int L = 0; L < kLayers; ++L, b += kRingBytes) {
+  for (int L = 0; L < num_rings; ++L, b += kRingBytes) {
     CUDA_CHECK(cudaMemcpyAsync(ring_kv[L], b, (size_t)attn::kRing * kHead, cudaMemcpyDeviceToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(ring_sc[L], b + (size_t)attn::kRing * kHead, (size_t)attn::kRing * kHead / 32,
                                cudaMemcpyDeviceToDevice, st));
@@ -703,7 +708,7 @@ void Model::Impl::state_restore_end(int h) {
     CUDA_CHECK(cudaMemcpyAsync(kvs[k].carry_kv, b, kCarryBytes / 2, cudaMemcpyDeviceToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(kvs[k].carry_sc, b + kCarryBytes / 2, kCarryBytes / 2, cudaMemcpyDeviceToDevice, st));
   }
-  if (spec) spec_windows(*spec, ss.end + kEndBytes, -1, 0, false, st);
+  if (spec) spec_windows(*spec, ss.end + (size_t)num_rings * kRingBytes + kKvSlots * kCarryBytes, -1, 0, false, st);
 }
 
 // What session h holds from position `from` on no longer belongs to its history: snapshots above it,
@@ -717,11 +722,11 @@ void Model::Impl::state_drop(int h, int from) {
   const bool sp = spec != nullptr;
   if (ss.disk) {  // the file's blocks
     for (auto i = ss.dsnaps.upper_bound(from); i != ss.dsnaps.end();) {
-      s.dpool.give_off(i->second, snap_bytes(sp)), s.dbytes -= Pool::round(snap_bytes(sp));
+      s.dpool.give_off(i->second, snap_bytes_n(num_rings, sp)), s.dbytes -= Pool::round(snap_bytes_n(num_rings, sp));
       i = ss.dsnaps.erase(i);
     }
     if (ss.end_pos > from) {
-      if (ss.dend != Pool::kNone) s.dpool.give_off(ss.dend, end_bytes(sp)), s.dbytes -= Pool::round(end_bytes(sp));
+      if (ss.dend != Pool::kNone) s.dpool.give_off(ss.dend, end_bytes_n(num_rings, sp)), s.dbytes -= Pool::round(end_bytes_n(num_rings, sp));
       ss.dend = Pool::kNone;
       ss.end_pos = -1;
     }
@@ -733,11 +738,11 @@ void Model::Impl::state_drop(int h, int from) {
     return;
   }
   for (auto i = ss.snaps.upper_bound(from); i != ss.snaps.end();) {
-    store_release(i->second, snap_bytes(sp));
+    store_release(i->second, snap_bytes_n(num_rings, sp));
     i = ss.snaps.erase(i);
   }
   if (ss.end_pos > from) {
-    store_release(ss.end, end_bytes(sp));
+    store_release(ss.end, end_bytes_n(num_rings, sp));
     ss.end = nullptr;
     ss.end_pos = -1;
   }
@@ -754,9 +759,9 @@ void Model::Impl::state_free(int h) {
   if (it == s.sess.end()) return;
   Store::Sess& ss = it->second;
   for (uint8_t* p : ss.pages) store_release(p, kPageBytes);
-  for (auto& sn : ss.snaps) store_release(sn.second, snap_bytes(spec != nullptr));
-  store_release(ss.end, end_bytes(spec != nullptr));
-  disk_release(s, ss, spec != nullptr);  // a spilled session's writes may still be queued: harmless
+  for (auto& sn : ss.snaps) store_release(sn.second, snap_bytes_n(num_rings, spec != nullptr));
+  store_release(ss.end, end_bytes_n(num_rings, spec != nullptr));
+  disk_release(s, ss, num_rings, spec != nullptr);  // a spilled session's writes may still be queued: harmless
   s.sess.erase(it);
 }
 
@@ -775,7 +780,7 @@ void Model::Impl::state_copy_snaps(int src, int dst, int upto) {
   s.pinned.push_back(src);
   for (const auto& sn : from)
     if (uint8_t* b = state_snap_buf(dst, sn.first))
-      CUDA_CHECK(cudaMemcpyAsync(b, sn.second, snap_bytes(spec != nullptr), cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(b, sn.second, snap_bytes_n(num_rings, spec != nullptr), cudaMemcpyDeviceToDevice, st));
   s.pinned.pop_back();
 }
 
@@ -787,13 +792,13 @@ void Model::Impl::state_drop_snap(int h, int pos) {
   if (it->second.disk) {
     const auto i = it->second.dsnaps.find(pos);
     if (i == it->second.dsnaps.end()) return;
-    s.dpool.give_off(i->second, snap_bytes(spec != nullptr)), s.dbytes -= Pool::round(snap_bytes(spec != nullptr));
+    s.dpool.give_off(i->second, snap_bytes_n(num_rings, spec != nullptr)), s.dbytes -= Pool::round(snap_bytes_n(num_rings, spec != nullptr));
     it->second.dsnaps.erase(i);
     return;
   }
   const auto i = it->second.snaps.find(pos);
   if (i == it->second.snaps.end()) return;
-  store_release(i->second, snap_bytes(spec != nullptr));
+  store_release(i->second, snap_bytes_n(num_rings, spec != nullptr));
   it->second.snaps.erase(i);
 }
 
@@ -847,14 +852,14 @@ Model::StateInfo Model::state_info(int h) const {
   if (ss.disk) {
     r.end_pos = ss.dend != Pool::kNone ? ss.end_pos : -1;
     for (const auto& sn : ss.dsnaps) r.snaps.push_back(sn.first);
-    r.disk_bytes = ss.dpages.size() * Pool::round(kPageBytes) + ss.dsnaps.size() * Pool::round(snap_bytes(spec)) +
-                   (ss.dend != Pool::kNone ? Pool::round(end_bytes(spec)) : 0);
+    r.disk_bytes = ss.dpages.size() * Pool::round(kPageBytes) + ss.dsnaps.size() * Pool::round(snap_bytes_n(d_->num_rings, spec)) +
+                   (ss.dend != Pool::kNone ? Pool::round(end_bytes_n(d_->num_rings, spec)) : 0);
     return r;
   }
   r.end_pos = ss.end ? ss.end_pos : -1;
   for (const auto& sn : ss.snaps) r.snaps.push_back(sn.first);
-  r.bytes = ss.pages.size() * Pool::round(kPageBytes) + ss.snaps.size() * Pool::round(snap_bytes(spec)) +
-            (ss.end ? Pool::round(end_bytes(spec)) : 0);
+  r.bytes = ss.pages.size() * Pool::round(kPageBytes) + ss.snaps.size() * Pool::round(snap_bytes_n(d_->num_rings, spec)) +
+            (ss.end ? Pool::round(end_bytes_n(d_->num_rings, spec)) : 0);
   return r;
 }
 size_t Model::state_bytes() const { return d_->store_s ? d_->store_s->bytes : 0; }

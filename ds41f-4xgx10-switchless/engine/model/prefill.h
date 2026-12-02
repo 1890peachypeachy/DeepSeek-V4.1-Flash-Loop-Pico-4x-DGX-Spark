@@ -9,8 +9,11 @@ constexpr int kSnapRows = 128;
 constexpr size_t kSnapKv = (size_t)kSnapRows * kHead;       // bytes per layer
 constexpr size_t kSnapSc = (size_t)kSnapRows * kHead / 32;
 constexpr size_t kSnapBytes = kLayers * (kSnapKv + kSnapSc);
-inline uint8_t* snap_kv(uint8_t* b, int L) { return b + L * kSnapKv; }
-inline uint8_t* snap_sc(uint8_t* b, int L) { return b + kLayers * kSnapKv + L * kSnapSc; }
+inline size_t snap_bytes_rings(int nrings) { return (size_t)nrings * (kSnapKv + kSnapSc); }
+inline uint8_t* snap_kv_n(uint8_t* b, int L) { return b + (size_t)L * kSnapKv; }
+inline uint8_t* snap_sc_n(uint8_t* b, int L, int nrings) { return b + (size_t)nrings * kSnapKv + (size_t)L * kSnapSc; }
+inline uint8_t* snap_kv(uint8_t* b, int L) { return snap_kv_n(b, L); }
+inline uint8_t* snap_sc(uint8_t* b, int L) { return snap_sc_n(b, L, kLayers); }
 
 // Sequence parallel: of a chunk of M rows, rank r owns rows [r q, r q + n) with q = q_rows(M) (n = q
 // but for the last ranks): their residual stream, mixes, sublayer boundaries and the row-split work.
@@ -112,6 +115,15 @@ struct Prefill {
   int e_pos0[2] = {-1, -1}, e_n[2] = {0, 0};  // the positions of each set's pending lookups (-1: none)
   int e_last = 1;  // the set of the chunk enqueued last: the next chunk's lookups go to the other
   std::vector<uint32_t> ids[2];
+  // Loop scratch (allocated iff loop_s.cfg.enabled)
+  bf16 *loop_anchor_x = nullptr, *loop_prev_x = nullptr;
+  float *loop_anchor_pm = nullptr;
+  float *loop_entry_pair = nullptr, *loop_entry_sscale = nullptr, *loop_entry_part = nullptr, *loop_entry_mid = nullptr;
+  bf16 *loop_z = nullptr;
+  float *loop_mid_full = nullptr, *loop_mid_a2a = nullptr, *loop_mid_sh1 = nullptr, *loop_mid_sh3 = nullptr;
+  bf16 *loop_sh1 = nullptr, *loop_sh3 = nullptr, *loop_sh_act = nullptr;
+  uint8_t *loop_sh_q = nullptr, *loop_sh_s = nullptr;
+  float *loop_lora_mid = nullptr, *loop_lora_mid2 = nullptr;
   PLayer pl[kLayers];
 };
 

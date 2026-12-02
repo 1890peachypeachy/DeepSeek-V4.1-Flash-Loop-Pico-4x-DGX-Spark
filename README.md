@@ -1,13 +1,73 @@
-# DeepSeek-V4.1-Flash-1017 on 4× NVIDIA DGX Spark (Pico v2 `spark-max`)
+# DeepSeek-V4.1-Flash-1017 + Native `R5-A@300` Looped Reasoning on 4× NVIDIA DGX Spark (Pico v2)
 
 <p align="center">
   <img src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1017-0f172a?style=flat-square&labelColor=000000" alt="Model">
+  <img src="https://img.shields.io/badge/loop-R5--A%40300%20depth%3D2%20LoopCD-0ea5e9?style=flat-square&labelColor=000000" alt="Looped Reasoning">
   <img src="https://img.shields.io/badge/hardware-4x%20NVIDIA%20DGX%20Spark%20(GB10)-76b900?style=flat-square&labelColor=000000" alt="Hardware">
-  <img src="https://img.shields.io/badge/prefill-16.5K%20tok%2Fs%20cold%20%7C%203.52M%20cached-2563eb?style=flat-square&labelColor=000000" alt="Prefill">
-  <img src="https://img.shields.io/badge/decode-284%20tok%2Fs%201u%20%7C%20702--726%20tok%2Fs%2032u-16a34a?style=flat-square&labelColor=000000" alt="Decode">
-  <img src="https://img.shields.io/badge/context-1M%20tokens%20(213%20tok%2Fs,%200%20spill)-7c3aed?style=flat-square&labelColor=000000" alt="Context">
+  <img src="https://img.shields.io/badge/decode-74.6%20tok%2Fs%20C1%20%7C%20172.5%20tok%2Fs%20C4-16a34a?style=flat-square&labelColor=000000" alt="Decode">
+  <img src="https://img.shields.io/badge/LCB%20smoke4-4%2F4%20(100%25)%20in%208.0m-2563eb?style=flat-square&labelColor=000000" alt="LCB smoke4">
   <img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square&labelColor=000000" alt="License">
 </p>
+
+Fork of [`bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark`](https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark) (`79577e6`, MIT) adding a **native C++/CUDA port of Jason Titus's [`R5-A@300`](https://github.com/jasontitus/dsv41-loop-eval) recurrent-depth loop**, a **float32 Gumbel `+INF` sampler fix**, and **zero-drop switched 200G RoCEv2 Priority 3 PFC (`DSGB10_RING_TC=106`)** on **4× NVIDIA DGX Spark (`TP=4`)**:
+
+- **`74.6 tok/s` C1 decode** (`7.1×` faster than vLLM eager `10.5 tok/s`, `4.9×` faster than stock vLLM `15.3 tok/s`) and **`172.5 tok/s` C4 aggregate** (`9,776 tok/s` prefill at 13.5K) while running **2 recurrent passes over layers 24–35 + `LoopCD-Hidden` (`ω=0.3`)** with **CUDA graphs, fast NVMe Engram, and lossless DSpark speculative decoding intact**.
+- **`4/4` (`100%`) on LiveCodeBench v6 `smoke4` (`0` cap hits, `15,996` mean tokens, `8.0 min` wall-clock)** — lifting stock Pico lossless (`3/4`, `10.7 min`, `27,405` mean tokens) to match `R5-A@300` vLLM (`4/4`) at **`5.2×` faster wall-clock time** (`8.0 min` vs `41.3 min`) and **`0` garbage tokens**.
+- **Verified `C1–C8` Concurrency:** Smooth batch-graph scaling from `C1` (`74.6 tok/s`) up to `C8` (`138.9 agg tok/s` greedy OFF, `143.5 agg tok/s` sampled ON `temp=1.0`), `30/30` math & `19/20` instruction-following on `qbench`, `20/20` summary facts (`0` stale), and `23/24` `halluc_eval` (`think=off`).
+- **Zero-Drop Switched 200G RoCEv2 (`DSGB10_RING_TC=106`):** Maps Pico's RDMA QPs to `DSCP 26` / Priority 3 (`PFC=1`) so switched ConnectX-7 fabrics see `+0` `rx_prio0_buf_discard`, `+0` `out_of_sequence`, and `+0` `packet_seq_err` across all 8 NIC ports.
+
+Full `R5-A@300` loop + RoCEv2 benchmark report: **[results/loop-r5a-300/BENCHMARKS.md](results/loop-r5a-300/BENCHMARKS.md)** · Full credits: **[CREDITS.md](CREDITS.md)**.
+
+---
+
+## Speed, Intelligence & Concurrency Results (4× DGX Spark, TP=4)
+
+### `R5-A@300` Loop vs. Stock Pico Lossless vs. vLLM Eager (`127.0.0.1` isolated benchmarks)
+
+| Engine / Profile | C1 Decode | C4 Agg (`speed_probe`) | Prefill (13.5K) | `qbench` (`math` / `if` / `summary`) | `halluc_eval` (`off` / `on`) | LCB v6 `smoke4` | Mean Tok / Wall Time |
+|---|---:|---:|---:|---|---|---:|---|
+| **vLLM `T1`** (stock `depth=1`, eager) | `15.3 tok/s` | `45.3 tok/s` | `3,619 tok/s` | `30/30 · 18/20 · 20/20` | `24/24* · 23/24*` | `3/4` (`75%`) | `26,236 tok / 48.0m` |
+| **vLLM `T2CD`** (`R5-A@300` `depth=2, ω=0.3`, eager) | `10.5 tok/s` | `33.1 tok/s` | `2,479 tok/s` | `30/30 · 18/20 · 20/20` | `24/24* · 23/24*` | **`4/4` (`100%`)** | `18,929 tok / 41.3m` |
+| **Pico Lossless** *(pre-fix Gumbel `+INF`)* | `99.6 tok/s` | `187.9 tok/s` | `18,926 tok/s` | `30/30 · 18/20 · 20/20` | `24/24* · 21/24*` | `0/4` (`0%`) | `23,256 tok / 9.9m` |
+| **Pico Max-Speed** *(Gumbel fixed)* | **`180.0 tok/s`** | **`208.7 tok/s`** | `149,500 tok/s` | `28/30 · 18/20 · 20/20` | `23/24 · 18/24` | `0/4` (`0%`) | `30,914 tok / 8.8m` |
+| **Pico Lossless** *(Gumbel fixed)* | `100.9 tok/s` | `190.0 tok/s` | **`192,457 tok/s`** | `30/30 · 19/20 · 20/20` | `23/24 · 19/24` | `3/4` (`75%`) | `27,405 tok / 10.7m` |
+| **Pico Lossless + `R5-A@300` Loop** (`depth=2, ω=0.3`) | **`74.6 tok/s`** | **`172.5 tok/s`** | `9,776 tok/s` | **`30/30 · 19/20 · 20/20`** | **`23/24 · 20/24`** | **`4/4` (`100%`)** | **`15,996 tok / 8.0m`** |
+
+### Concurrency Scaling (`C1–C8`) — Pico Lossless + `R5-A@300`
+
+| Concurrency | Prompt Workload | Streams OK | Aggregate | Per-Stream Mean |
+|---|---|---:|---:|---:|
+| `C1` (`speed_probe`, 512 tok) | Greedy `think=off` | `3/3` | `74.6 tok/s` | `74.6 tok/s` |
+| `C2` (distinct 256 tok) | Greedy `think=off` | `2/2` | `97.2 tok/s` | `50.0 tok/s` |
+| `C4` (distinct 256 tok) | Greedy `think=off` | `4/4` | `118.9 tok/s` (`172.5` shared) | `30.7 tok/s` |
+| `C6` (distinct 256 tok) | Greedy `think=off` | `6/6` | `124.7 tok/s` | `24.1 tok/s` |
+| `C8` (distinct 256 tok) | Greedy `think=off` | `8/8` | `138.9 tok/s` | `20.6 tok/s` |
+| `C8` (distinct 256 tok, sampled) | `think=on`, `temp=1.0`, `seed=42` | `8/8` | **`143.5 tok/s`** | `19.0 tok/s` |
+
+---
+
+## What Changed From Upstream Pico v2 (`79577e6`)
+
+1. **Float32 Gumbel `+INF` Sampler Fix (`engine/model/sample.cu`, `engine/dspark/dspark.cu`):**
+   `((float)(h >> 40) + 0.5f) * (1.0f / 16777216.0f)` rounded values near `UINT64_MAX` to `1.0f` in `float32`, causing `-logf(1.0f - u) = +INF` (random garbage/collapse under sampled `temp=1.0` reasoning). Switching to 23-bit mantissa bucketing (`((float)(h >> 41) + 0.5f) * (1.0f / 8388608.0f)`) guarantees `u <= 0.99999994f < 1.0f` across all $2^{23}$ buckets and eliminates `+INF` completely.
+2. **Native C++/CUDA `R5-A@300` Recurrent-Depth Loop (`engine/model/loop.h`, `engine/model/loop.cu`, `engine/model/model.cu`, `engine/model/prefill.cu`, `engine/model/state.cu`, `engine/kernels/moe.cu`):**
+   - `WorkspaceEntry` fusion, `LoopCD-Hidden` (`ω=0.3`), and all 8 TP-sharded stem LoRAs across layers `24–39` (`wq_a`, `wkv`, `wq_b`, grouped `wo_a`, `wo_b`, `shexp_w1/w3/w2`) inside CUDA-graph-capturable FP32 kernels.
+   - 52-ring per-pass sliding-window KV isolation (`40` base layers + `12` pass-1 core layers `L24–35`), including dynamic session snapshot save/restore (`state.cu`).
+   - `has_sh` guards added to the three decode MoE epilogues in `engine/kernels/moe.cu` (`k_moe_down`, `k_moe_down_r16`, `k_moe_down_rg`) so disabling the base shared expert to run the LoRA-adapted shared expert never reads uninitialized shared memory.
+   - Opt-in via `DSGB10_LOOP_BIN`: leaving it unset preserves stock `depth=1` bit-for-bit (`DSGB10_LOOP_ZERO=2` also verifies `3/3` bit-exact `depth=2` control parity against stock).
+3. **Switched 200G RoCEv2 Lossless PFC QoS (`engine/comm/ring.cpp`):**
+   Added `DSGB10_RING_TC` (`traffic_class` + `sl`, default `0`). Setting `DSGB10_RING_TC=106` (`DSCP 26`, `sl=3`) moves ConnectX-7 RDMA QPs onto Priority 3 PFC, eliminating Priority 0 tail drops (`+0` discards / `+0` OOS / `+0` seq errors across all 8 NIC ports under `C4` burst load).
+4. **Standalone Loop Adapter Packer (`tools/pack_loop_adapter.py`, `tools/download_loop_adapter.sh`):**
+   Downloads Jason Titus's `R5-A@300` adapter tarball and packs it into `r5a_loop.bin` (`141,623,344` bytes, FP32, `md5: e3a457e6132d3494288a55d7bda827a3`) with only `torch`, `safetensors`, and `numpy`.
+
+---
+
+## Upstream Base Engine (`bonellisystems` `spark-max` Wave 5)
+
+Everything below from upstream Pico v2 `spark-max` (`79577e6`) remains intact — including `PROFILE=max-speed` and `PROFILE=lossless`, 1M-context slot scaling, DSpark self-distillation (`training/`), ConnectX-7 switchless ASIC hairpin (`networking/`), and the 5-section benchmark suite (`bench/`).
+
+<details>
+<summary>Original Upstream Pico v2 `spark-max` Wave 5 Highlights (`79577e6`)</summary>
 
 Complete, reproducible **4× NVIDIA DGX Spark** recipe and standalone **Pico v2 (`spark-max` Wave 5)** fork for **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** (official or Keys-abliterated `wo_b` L10–35 overlay) over a **switchless 200G ConnectX-7 RoCEv2 ring**:
 
@@ -15,10 +75,11 @@ Complete, reproducible **4× NVIDIA DGX Spark** recipe and standalone **Pico v2 
 - **253.8 tok/s** single-user standard decode (`266.4–267.4 tok/s` code median, peak **284.1**, **274.5 tok/s** @ 4K, **277.9 tok/s** @ 8K), **453.2 tok/s** across 8 distinct users (`556.3` @ 12u, `646.7` @ 24u), and **702.2–725.7 tok/s OFF / 698.8 tok/s ON across 32 concurrent streams — both passing Goodput SLO (`TTFT p95 < 2s` & `>15 tok/s`)!**
 - **Flat 200–233 tok/s 1M-context decode:** **202.4 tok/s** at 0K, **232.7 tok/s** at 256K, **200.8 tok/s** at 813K, and **213.1 tok/s** at **960,944 tokens** with **zero OOM and zero layer or KV disk spill** (`450.55 / 512 GiB` peak cluster unified RAM, `0.0 MiB` swap).
 - **Hardware ConnectX-7 ASIC Hairpin (`DSGB10_RING_DIRECT=3`):** Eliminates CPU relays on a switchless 4-Spark ring (`2.30 µs` 2-hop RDMA latency, `13.0 GB/s` per domain, `4.14 TB` hairpinned with **0 drops / 0 software packets**).
-- **4-Spark Parallel DSpark Self-Distillation (`training/`), Lossless MXFP4 Drafter (`DRAFT_FP4=1`) & Wave-3 Gate (`cfmlp_wave3.bin`):** Built-in FP8-STE training scripts to adapt the 3 DSpark drafter blocks (`mtp.0`–`mtp.2`) to any fine-tune or abliterated overlay, paired with a device-side 2,048-token trigram + 32-token bigram anti-repetition guard (`DSGB10_RELAX_NOREP=2048`) delivering loop-free 4K–8K+ outputs (**274.5 tok/s** OFF / **241.2 tok/s** ON @ 4K; **277.9 tok/s** @ 8K).
-- **Two one-line profiles in `.env`:** `PROFILE=max-speed` (default — Wave 5 maximum TPS, prefill & 32-stream goodput, `0.0241` nats prefill KL) and `PROFILE=lossless` (strictly exact FP16/BF16 attention & decode, `0.0000` KL, keeping lossless ConnectX-7 hairpin, `DSGB10_DRAFT_FP4=1`, 32 slots, single-pass 32-entry wide drafter & `kFlagNoHead` batch prefill).
+- **4-Spark Parallel DSpark Self-Distillation (`training/`), Lossless MXFP4 Drafter (`DRAFT_FP4=1`) & Wave-3 Gate (`cfmlp_wave3.bin`):** Built-in FP8-STE training scripts to adapt the 3 DSpark drafter blocks (`mtp.0`–`mtp.2`) to any fine-tune or abliterated overlay, paired with a device-side 2,048-token trigram + 32-token bigram anti-repetition guard (`DSGB10_RELAX_NOREP=2048`).
 
-Full benchmark report & raw telemetry: [results/BENCHMARK_REPORT.md](results/BENCHMARK_REPORT.md) · [results/full-bench.json](results/full-bench.json) · [results/kl_comparison.json](results/kl_comparison.json).  
+</details>
+
+Full upstream Wave 5 telemetry: [results/BENCHMARK_REPORT.md](results/BENCHMARK_REPORT.md) · [results/full-bench.json](results/full-bench.json) · [results/kl_comparison.json](results/kl_comparison.json).  
 Upstream Pico v2 documentation: [docs/UPSTREAM_PICO_README.md](docs/UPSTREAM_PICO_README.md) · [ds41f-4xgx10-switchless/README.md](ds41f-4xgx10-switchless/README.md).
 
 ---
@@ -57,8 +118,8 @@ Run every step from **rank 0** (`spark1`) unless noted otherwise.
 ### 1. Clone & Configure
 
 ```bash
-git clone https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark.git
-cd DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark
+git clone https://github.com/1890peachypeachy/DeepSeek-V4.1-Flash-Loop-Pico-4x-DGX-Spark.git
+cd DeepSeek-V4.1-Flash-Loop-Pico-4x-DGX-Spark
 
 cp .env.example .env
 cp fleet.conf.example fleet.conf
@@ -99,7 +160,23 @@ sudo bash ~/dsgb10/setup-nic-hairpin.sh up
 sudo bash ~/dsgb10/setup-nic-hairpin.sh status   # verify skip_sw in_hw rules + hairpin_queue_size=8192
 ```
 
-*(Prefer CPU-relay ring without sudo NIC changes? Simply set `USE_HAIRPIN=0` in `.env`.)*
+*(Prefer CPU-relay ring without sudo NIC changes, or running on a switched 200G RoCEv2 fabric? Set `USE_HAIRPIN=0` in `.env`. On switched ConnectX-7 fabrics with Priority 3 / DSCP 26 PFC, set `--setenv DSGB10_RING_TC=106` in `PICO_EXTRA`.)*
+
+### 4B. Download & Pack the `R5-A@300` Looped Reasoning Adapter
+
+```bash
+# Requires torch, safetensors, numpy:
+bash tools/download_loop_adapter.sh
+# Writes /var/tmp/dsv41-loop/r5a_loop.bin (141,623,344 bytes, md5: e3a457e6132d3494288a55d7bda827a3)
+```
+
+Copy `r5a_loop.bin` to the exact same path on all 4 Sparks (e.g. `node1..node3`), then set `PROFILE=lossless` and add the loop flags in `.env`:
+
+```bash
+PROFILE=lossless
+USE_HAIRPIN=0   # set 1 if using switchless hardware hairpin
+PICO_EXTRA="--setenv DSGB10_LOOP_BIN=/var/tmp/dsv41-loop/r5a_loop.bin --setenv DSGB10_LOOP_DEPTH=2 --setenv DSGB10_LOOP_OMEGA=0.3 --setenv DSGB10_LOOP_ZERO=0 --setenv DSGB10_RING_TC=106"
+```
 
 ### 5. Start & Verify
 
@@ -228,7 +305,8 @@ All numbers below were measured on a 4× NVIDIA DGX Spark cluster running `PROFI
 | `cfmlp_wave3.bin` | Recalibrated Wave-3 speculative confidence MLP gate (`Val BCE 0.592 → 0.371`) |
 | `networking/` | ConnectX-7 hardware ASIC hairpin kit (`cx7_tx_tag.c`, `generate-hairpin-conf.sh`, `setup-nic-hairpin.sh`, `cx7-hairpin.service`) |
 | `training/` | 4-Spark parallel FP8-STE DSpark drafter self-distillation & CF_MLP recalibration scripts |
-| `bench/`, `results/` | 5-section local benchmark harness, GPU LM-head KL evaluator, and verified results |
+| `tools/` | Standalone `R5-A@300` adapter downloader & FP32 binary packer (`download_loop_adapter.sh`, `pack_loop_adapter.py`) |
+| `bench/`, `results/` | 5-section benchmark suite and verified telemetry (`results/loop-r5a-300/BENCHMARKS.md` + `results/BENCHMARK_REPORT.md`) |
 | `docs/` | [PATCHES.md](docs/PATCHES.md) (`spark-max` commits), [HAIRPIN.md](docs/HAIRPIN.md), [TUNING.md](docs/TUNING.md), [UPSTREAM_PICO_README.md](docs/UPSTREAM_PICO_README.md) |
 | `ds41f-4xgx10-switchless/` | Full Pico v2 C++/CUDA/Rust engine with all 17 `spark-max` commits (Waves 1–5) baked in |
 
@@ -248,4 +326,4 @@ All numbers below were measured on a 4× NVIDIA DGX Spark cluster running `PROFI
 
 ## Credits
 
-See [CREDITS.md](CREDITS.md) and [NOTICE](NOTICE) for full attributions to DeepSeek AI, Pico (`Picom-code/pico-dgx-ds4`), and Keys (`drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated`).
+See [CREDITS.md](CREDITS.md) and [NOTICE](NOTICE) for full attributions to **Jason Titus (`@jasontitus`)** (`dsv41-loop-eval` `R5-A@300` loop adapter, LoopCD `arXiv:2610.02185`), **Michael De Blok (`@michaeldeblok`) / Bonelli Systems** (`DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark`), **Patrick Moorhead (`@Picom-code`)** (`pico-dgx-ds4`), **Andy Shu (`@blaesus`)** (`dsgx10`), **DeepSeek AI**, **drowzeys ("Keys")**, **MiaAI-Lab**, and **NVIDIA**.
