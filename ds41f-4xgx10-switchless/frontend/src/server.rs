@@ -70,6 +70,87 @@ pub struct ServerConfig {
 /// requests may need more (--max-body-mb); see docs/vision.md for what a large body costs in memory.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 << 20;
 
+/// Prometheus counters and latency sums read by external monitors (GET /metrics).
+#[derive(Default)]
+pub(crate) struct Metrics {
+    generation_tokens_total: AtomicU64,
+    generation_tokens_running: AtomicU64,
+    prompt_tokens_total: AtomicU64,
+    prompt_tokens_cached_total: AtomicU64,
+    ttft_us_sum: AtomicU64,
+    ttft_count: AtomicU64,
+    prefill_us_sum: AtomicU64,
+    prefill_count: AtomicU64,
+    tpot_us_sum: AtomicU64,
+    tpot_count: AtomicU64,
+}
+
+impl Metrics {
+    fn render(&self, running: u32, waiting: u32) -> String {
+        let gen_total = self.generation_tokens_total.load(Ordering::Relaxed);
+        let gen_running = self.generation_tokens_running.load(Ordering::Relaxed);
+        let prompt_total = self.prompt_tokens_total.load(Ordering::Relaxed);
+        let prompt_cached = self.prompt_tokens_cached_total.load(Ordering::Relaxed);
+        let prefill_s = self.prefill_us_sum.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let prefill_n = self.prefill_count.load(Ordering::Relaxed);
+        let ttft_s = self.ttft_us_sum.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let ttft_n = self.ttft_count.load(Ordering::Relaxed);
+        let tpot_s = self.tpot_us_sum.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let tpot_n = self.tpot_count.load(Ordering::Relaxed);
+        format!(
+            "# HELP tensorfold:requests_running Number of requests currently running\n\
+# TYPE tensorfold:requests_running gauge\n\
+tensorfold:requests_running {running}\n\
+# HELP tensorfold:requests_waiting Number of requests waiting in queue\n\
+# TYPE tensorfold:requests_waiting gauge\n\
+tensorfold:requests_waiting {waiting}\n\
+# HELP tensorfold:generation_tokens_total Total completed output tokens\n\
+# TYPE tensorfold:generation_tokens_total counter\n\
+tensorfold:generation_tokens_total {gen_total}\n\
+# HELP tensorfold:generation_tokens_running Output tokens currently in flight\n\
+# TYPE tensorfold:generation_tokens_running gauge\n\
+tensorfold:generation_tokens_running {gen_running}\n\
+# HELP tensorfold:prompt_tokens_total Total completed prompt tokens\n\
+# TYPE tensorfold:prompt_tokens_total counter\n\
+tensorfold:prompt_tokens_total {prompt_total}\n\
+# HELP tensorfold:prompt_tokens_cached_total Total prompt tokens served from prefix cache\n\
+# TYPE tensorfold:prompt_tokens_cached_total counter\n\
+tensorfold:prompt_tokens_cached_total {prompt_cached}\n\
+# HELP tensorfold:request_prefill_seconds Request prefill duration in seconds\n\
+# TYPE tensorfold:request_prefill_seconds summary\n\
+tensorfold:request_prefill_seconds_sum {prefill_s:.6}\n\
+tensorfold:request_prefill_seconds_count {prefill_n}\n\
+# HELP tensorfold:time_to_first_token_seconds Time to first token in seconds\n\
+# TYPE tensorfold:time_to_first_token_seconds summary\n\
+tensorfold:time_to_first_token_seconds_sum {ttft_s:.6}\n\
+tensorfold:time_to_first_token_seconds_count {ttft_n}\n\
+# HELP tensorfold:request_time_per_output_token_seconds Mean decode time per output token in seconds\n\
+# TYPE tensorfold:request_time_per_output_token_seconds summary\n\
+tensorfold:request_time_per_output_token_seconds_sum {tpot_s:.6}\n\
+tensorfold:request_time_per_output_token_seconds_count {tpot_n}\n"
+        )
+    }
+
+    fn record_done(&self, prompt: usize, cached: usize, completion: usize, ttft_s: f64, total_s: f64) {
+        self.generation_tokens_total.fetch_add(completion as u64, Ordering::Relaxed);
+        self.prompt_tokens_total.fetch_add(prompt as u64, Ordering::Relaxed);
+        self.prompt_tokens_cached_total.fetch_add(cached.min(prompt) as u64, Ordering::Relaxed);
+        let ttft_us = (ttft_s.max(0.0) * 1_000_000.0).round() as u64;
+        self.ttft_us_sum.fetch_add(ttft_us, Ordering::Relaxed);
+        self.ttft_count.fetch_add(1, Ordering::Relaxed);
+        if prompt > 0 {
+            self.prefill_us_sum.fetch_add(ttft_us.max(1), Ordering::Relaxed);
+            self.prefill_count.fetch_add(1, Ordering::Relaxed);
+        }
+        if completion >= 2 && total_s > ttft_s {
+            let tpot_s = (total_s - ttft_s) / ((completion - 1) as f64);
+            let tpot_us = (tpot_s * 1_000_000.0).round().max(1.0) as u64;
+            self.tpot_us_sum.fetch_add(tpot_us, Ordering::Relaxed);
+            self.tpot_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 pub struct App {
     pub cfg: ServerConfig,
     pub tok: Arc<Tokenizer>,
@@ -80,6 +161,7 @@ pub struct App {
     sessions: Mutex<SessionTable>,
     think_end_id: Option<u32>,
     counter: AtomicU64,
+    metrics: Metrics,
 }
 
 impl App {
@@ -87,7 +169,7 @@ impl App {
         let think_end_id = tok.token_id("</think>");
         let gate = Gate::new(cfg.hold);
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
-        Arc::new(App { cfg, tok, engine, gate, image_rows, sessions: Mutex::new(SessionTable::new(256, 16 << 20)), think_end_id, counter: AtomicU64::new(0) })
+        Arc::new(App { cfg, tok, engine, gate, image_rows, sessions: Mutex::new(SessionTable::new(256, 16 << 20)), think_end_id, counter: AtomicU64::new(0), metrics: Metrics::default() })
     }
 
     /// The session table an earlier run saved (session.rs `load`), for the next turns of its
@@ -128,7 +210,7 @@ impl App {
 
 pub fn router(app: Arc<App>) -> Router {
     let max_body = app.cfg.max_body_bytes;
-    let routes = Router::new().route("/health", get(health)).route("/v1/models", get(models)).route("/v1/chat/completions", post(chat));
+    let routes = Router::new().route("/health", get(health)).route("/metrics", get(metrics)).route("/v1/models", get(models)).route("/v1/chat/completions", post(chat));
     body_limit(routes, max_body).with_state(app)
 }
 
@@ -244,6 +326,12 @@ async fn health(State(app): State<Arc<App>>) -> Response {
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "engine not connected\n").into_response()
     }
+}
+
+async fn metrics(State(app): State<Arc<App>>) -> Response {
+    let (running, waiting) = app.gate.counts();
+    let body = app.metrics.render(running, waiting);
+    (StatusCode::OK, [("content-type", "text/plain; version=0.0.4; charset=utf-8")], body).into_response()
 }
 
 async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -669,6 +757,7 @@ struct Gen {
     done: bool,
     t0: Instant,
     first_token: Option<Instant>,
+    live_tokens: u64,
 }
 
 impl Gen {
@@ -683,6 +772,7 @@ impl Gen {
             match ev {
                 EngineEvent::Tokens(t) => {
                     self.first_token.get_or_insert_with(Instant::now);
+                    let prev_kept = self.kept;
                     for &id in &t.ids {
                         self.ids.push(id);
                         if self.stopped.is_some() {
@@ -707,6 +797,11 @@ impl Gen {
                             self.app.engine.cancel(self.req_id);
                         }
                     }
+                    let added_kept = (self.kept - prev_kept) as u64;
+                    if added_kept > 0 {
+                        self.live_tokens += added_kept;
+                        self.app.metrics.generation_tokens_running.fetch_add(added_kept, Ordering::Relaxed);
+                    }
                     if self.stopped.is_none() {
                         if let Some(g) = &self.app.cfg.loop_guard {
                             let out_ids = &self.ids[..self.kept];
@@ -726,6 +821,10 @@ impl Gen {
                 }
                 EngineEvent::Done(d) => {
                     self.done = true;
+                    let live = std::mem::take(&mut self.live_tokens);
+                    if live > 0 {
+                        self.app.metrics.generation_tokens_running.fetch_sub(live, Ordering::Relaxed);
+                    }
                     if d.reason == DoneReason::Error {
                         self.app.sessions.lock().unwrap().abandon(self.session_id);
                         self.app.engine.release(self.session_id);
@@ -754,6 +853,7 @@ impl Gen {
                     let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
+                    self.app.metrics.record_done(usage.prompt, usage.cached as usize, usage.completion, ttft, total);
                     if let Some(dir) = &self.app.cfg.dump_dir {
                         // the output's ids: the first `kept` count as output, the rest came after a stop
                         let rec = json!({"req_id": self.req_id, "ids": self.ids, "kept": self.kept, "finish": finish.as_str(),
@@ -798,6 +898,10 @@ impl Gen {
 
 impl Drop for Gen {
     fn drop(&mut self) {
+        let live = std::mem::take(&mut self.live_tokens);
+        if live > 0 {
+            self.app.metrics.generation_tokens_running.fetch_sub(live, Ordering::Relaxed);
+        }
         if !self.done {
             // The client went away mid-request. A cancelled session keeps what it processed, of
             // which what we received is a prefix: still good for the conversation's next turn.
@@ -904,6 +1008,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         done: false,
         t0: Instant::now(),
         first_token: None,
+        live_tokens: 0,
     })
 }
 
@@ -984,6 +1089,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         done: false,
         t0: Instant::now(),
         first_token: None,
+        live_tokens: 0,
     })
 }
 
@@ -1767,5 +1873,24 @@ pub(crate) mod tests {
         assert_eq!(post_status(4096, 1 << 20).await, 413);
         // the limit follows the setting
         assert_eq!(post_status(2 << 20, 1 << 20).await, 200);
+    }
+
+    #[test]
+    fn metrics_render_matches_prometheus_expectations() {
+        let m = Metrics::default();
+        m.generation_tokens_running.fetch_add(12, Ordering::Relaxed);
+        m.record_done(100, 60, 21, 0.25, 1.25);
+        let body = m.render(2, 1);
+        assert!(body.contains("tensorfold:requests_running 2\n"));
+        assert!(body.contains("tensorfold:requests_waiting 1\n"));
+        assert!(body.contains("tensorfold:generation_tokens_total 21\n"));
+        assert!(body.contains("tensorfold:generation_tokens_running 12\n"));
+        assert!(body.contains("tensorfold:prompt_tokens_total 100\n"));
+        assert!(body.contains("tensorfold:prompt_tokens_cached_total 60\n"));
+        assert!(body.contains("tensorfold:request_prefill_seconds_sum 0.250000\n"));
+        assert!(body.contains("tensorfold:request_prefill_seconds_count 1\n"));
+        assert!(body.contains("tensorfold:time_to_first_token_seconds_sum 0.250000\n"));
+        assert!(body.contains("tensorfold:request_time_per_output_token_seconds_sum 0.050000\n"));
+        assert!(body.contains("tensorfold:request_time_per_output_token_seconds_count 1\n"));
     }
 }
